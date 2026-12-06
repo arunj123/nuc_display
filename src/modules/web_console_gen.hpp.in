@@ -1,0 +1,3 @@
+#pragma once
+
+inline constexpr const char* HTML_CONSOLE = R"NUC_WEB_HTML(@WEB_CONSOLE_CONTENT@)NUC_WEB_HTML";

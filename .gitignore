@@ -1,8 +1,10 @@
 build/
+build_*/
 bin/
 *.o
 *.so
 *.a
+*.tmp
 .vscode/
 .DS_Store
 atests/
@@ -11,8 +13,6 @@ googletest-build/
 googletest-populate-prefix/
 _deps/
 tests/sample.mp4
-config.json
 nuc_display.service.resolved
-build_rpi/
 assets/stocks/*.png
 manual_screenshot.png

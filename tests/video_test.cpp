@@ -7,11 +7,15 @@
 
 using namespace nuc_display::modules;
 
-// Helper: open DRM device and init VA-API on a decoder, or skip
-static int setup_vaapi(VideoDecoder& decoder) {
+// Helper: open DRM device and init HW video decoder, or skip
+static int setup_hw_decoder(VideoDecoder& decoder) {
     int drm_fd = open("/dev/dri/renderD128", O_RDWR);
     if (drm_fd >= 0) {
+#ifdef PLATFORM_RPI
+        auto init_res = decoder.init_v4l2(drm_fd);
+#else
         auto init_res = decoder.init_vaapi(drm_fd);
+#endif
         if (!init_res) {
             close(drm_fd);
             return -1;
@@ -22,14 +26,14 @@ static int setup_vaapi(VideoDecoder& decoder) {
 
 TEST(VideoDecoderTest, LoadAndProcessVideoOnly) {
     VideoDecoder decoder;
-    int drm_fd = setup_vaapi(decoder);
+    int drm_fd = setup_hw_decoder(decoder);
     if (drm_fd < 0) {
-        std::cout << "[ WARNING  ] VA-API hardware not found, attempting software fallback.\n";
+        std::cout << "[ WARNING  ] HW decoder not found, attempting software fallback.\n";
     }
 
     auto result = decoder.load("sample_no_audio.mp4");
     if (!result.has_value()) {
-        close(drm_fd);
+        if (drm_fd >= 0) close(drm_fd);
         GTEST_SKIP() << "Failed to load sample_no_audio.mp4";
     }
 
@@ -37,14 +41,14 @@ TEST(VideoDecoderTest, LoadAndProcessVideoOnly) {
     for (int i = 0; i < 5; ++i) {
         decoder.process(i * 0.033);
     }
-    close(drm_fd);
+    if (drm_fd >= 0) close(drm_fd);
 }
 
 TEST(VideoDecoderTest, LoadAndProcessVideoWithAudio) {
     VideoDecoder decoder;
-    int drm_fd = setup_vaapi(decoder);
+    int drm_fd = setup_hw_decoder(decoder);
     if (drm_fd < 0) {
-        std::cout << "[ WARNING  ] VA-API hardware not found, attempting software fallback.\n";
+        std::cout << "[ WARNING  ] HW decoder not found, attempting software fallback.\n";
     }
 
     decoder.set_audio_enabled(true);
@@ -53,21 +57,21 @@ TEST(VideoDecoderTest, LoadAndProcessVideoWithAudio) {
 
     auto result = decoder.load("sample_with_audio.mp4");
     if (!result.has_value()) {
-        close(drm_fd);
+        if (drm_fd >= 0) close(drm_fd);
         GTEST_SKIP() << "Failed to load sample_with_audio.mp4";
     }
 
     for (int i = 0; i < 5; ++i) {
         decoder.process(i * 0.033);
     }
-    close(drm_fd);
+    if (drm_fd >= 0) close(drm_fd);
 }
 
 TEST(VideoDecoderTest, PlaylistLoadAndCycle) {
     VideoDecoder decoder;
-    int drm_fd = setup_vaapi(decoder);
+    int drm_fd = setup_hw_decoder(decoder);
     if (drm_fd < 0) {
-        std::cout << "[ WARNING  ] VA-API hardware not found, attempting software fallback.\n";
+        std::cout << "[ WARNING  ] HW decoder not found, attempting software fallback.\n";
     }
 
     // Load a playlist with two videos
@@ -94,7 +98,7 @@ TEST(VideoDecoderTest, PlaylistLoadAndCycle) {
         decoder.process(i * 0.033);
     }
 
-    close(drm_fd);
+    if (drm_fd >= 0) close(drm_fd);
 }
 
 TEST(ContainerReaderTest, OpenValidFile) {

@@ -1,7 +1,7 @@
 #include "renderer.hpp"
+#include <cmath>
 #include <iostream>
 #include <vector>
-#include <cmath>
 
 namespace nuc_display::core {
 
@@ -33,8 +33,13 @@ const char* fragment_shader_source = R"(
 )";
 #include "weather_shader_gen.hpp"
 
-
-Renderer::Renderer() : program_(0), position_loc_(0), tex_coord_loc_(0), sampler_loc_(0), matrix_loc_(0), color_loc_(0), weather_program_(0), weather_pos_loc_(0), weather_matrix_loc_(0), weather_time_loc_(0), weather_code_loc_(0), weather_is_night_loc_(0), weather_wind_speed_loc_(0), weather_coord_loc_(0), vbo_(0), white_texture_(0), width_(0), height_(0) {
+Renderer::Renderer()
+    : program_(0), position_loc_(0), tex_coord_loc_(0), sampler_loc_(0),
+      matrix_loc_(0), color_loc_(0), type_loc_(0),
+      weather_program_(0), weather_pos_loc_(0), weather_matrix_loc_(0),
+      weather_time_loc_(0), weather_code_loc_(0), weather_is_night_loc_(0),
+      weather_wind_speed_loc_(0), weather_coord_loc_(0),
+      vbo_(0), white_texture_(0), width_(0), height_(0) {
     for (int i = 0; i < 16; i++) matrix_[i] = (i % 5 == 0) ? 1.0f : 0.0f;
 }
 
@@ -62,8 +67,8 @@ void Renderer::init(int width, int height) {
     tex_coord_loc_ = glGetAttribLocation(program_, "a_texCoord");
     sampler_loc_ = glGetUniformLocation(program_, "s_texture");
     matrix_loc_ = glGetUniformLocation(program_, "u_matrix");
-    color_loc_  = glGetUniformLocation(program_, "u_color");
-    type_loc_   = glGetUniformLocation(program_, "u_type");
+    color_loc_ = glGetUniformLocation(program_, "u_color");
+    type_loc_ = glGetUniformLocation(program_, "u_type");
 
     // Weather Shader initialization
     GLuint vs_w = compile_shader(GL_VERTEX_SHADER, vertex_shader_source);
@@ -81,7 +86,7 @@ void Renderer::init(int width, int height) {
     weather_wind_speed_loc_ = glGetUniformLocation(weather_program_, "u_wind_speed");
 
     glGenBuffers(1, &vbo_);
-    
+
     // Create a 1x1 white texture for untextured solid drawing
     uint8_t white_pixel[4] = {255, 255, 255, 255};
     white_texture_ = create_texture(white_pixel, 1, 1, 4);
@@ -93,31 +98,22 @@ void Renderer::init(int width, int height) {
 }
 
 void Renderer::update_matrix() {
-    // Identity
     for (int i = 0; i < 16; i++) matrix_[i] = (i % 5 == 0) ? 1.0f : 0.0f;
 
-    // Flip vertical (standard GLES2 is y-up, we want y-down for UI)
-    // Map [0, 1] to [-1, 1] with y-down: y' = 1.0 - 2.0 * y
-    // Matrix for [0, 1] space to NDC:
-    // x' = x * 2 - 1
-    // y' = 1 - y * 2
-    
-    // Initial mapping from 0..1 to NDC
     matrix_[0] = 2.0f;  matrix_[12] = -1.0f;
     matrix_[5] = -2.0f; matrix_[13] = 1.0f;
 
-    // Apply Flip
     if (flip_h_) { matrix_[0] *= -1.0f; matrix_[12] *= -1.0f; }
     if (flip_v_) { matrix_[5] *= -1.0f; matrix_[13] *= -1.0f; }
 
-    // Apply Rotation (simplified for 0, 90, 180, 270)
     if (rotation_ != 0) {
-        float rad = rotation_ * 3.14159f / 180.0f;
-        float c = cos(rad);
-        float s = sin(rad);
+        constexpr float PI = 3.14159265358979323846f;
+        float rad = static_cast<float>(rotation_) * PI / 180.0f;
+        float c = std::cos(rad);
+        float s = std::sin(rad);
         float m0 = matrix_[0], m12 = matrix_[12];
         float m5 = matrix_[5], m13 = matrix_[13];
-        
+
         matrix_[0] = m0 * c;
         matrix_[1] = m0 * s;
         matrix_[4] = m5 * -s;
@@ -144,11 +140,12 @@ void Renderer::clear(float r, float g, float b, float a) {
 }
 
 uint32_t Renderer::create_texture(const uint8_t* data, int width, int height, int channels) {
-    GLuint texture_id;
+    GLuint texture_id = 0;
     glGenTextures(1, &texture_id);
     glBindTexture(GL_TEXTURE_2D, texture_id);
 
     GLenum format = (channels == 4) ? GL_RGBA : GL_RGB;
+    glPixelStorei(GL_UNPACK_ALIGNMENT, (channels == 4) ? 4 : 1);
     glTexImage2D(GL_TEXTURE_2D, 0, format, width, height, 0, format, GL_UNSIGNED_BYTE, data);
 
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -195,7 +192,7 @@ void Renderer::draw_quad(uint32_t texture_id, float x, float y, float w, float h
 }
 
 void Renderer::draw_text(const std::vector<modules::GlyphData>& glyphs, float start_x, float start_y, float scale, float r, float g, float b, float a) {
-    if (glyphs.empty()) return;
+    if (glyphs.empty() || width_ <= 0 || height_ <= 0) return;
 
     glUseProgram(program_);
     glUniform1i(type_loc_, 1);
@@ -210,22 +207,19 @@ void Renderer::draw_text(const std::vector<modules::GlyphData>& glyphs, float st
     glVertexAttribPointer(tex_coord_loc_, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void*)(2 * sizeof(float)));
     glEnableVertexAttribArray(tex_coord_loc_);
 
-    // Batch: group consecutive glyphs sharing the same texture into a single draw call.
-    // Most text uses one texture per glyph, so we issue one draw per glyph but with
-    // minimal state changes (uniforms/attribs set once above, only texture bind changes).
     float x = start_x;
     GLuint last_tex = 0;
 
     for (const auto& glyph : glyphs) {
         if (glyph.texture_id == 0) {
-            x += glyph.advance / (float)width_ * scale;
+            x += glyph.advance / static_cast<float>(width_) * scale;
             continue;
         }
 
-        float w = (float)glyph.width / width_ * scale;
-        float h = (float)glyph.height / height_ * scale;
-        float xpos = x + (float)glyph.bearing_x / width_ * scale;
-        float ypos = start_y - (float)glyph.bearing_y / height_ * scale;
+        float w = static_cast<float>(glyph.width) / width_ * scale;
+        float h = static_cast<float>(glyph.height) / height_ * scale;
+        float xpos = x + (glyph.x_offset + static_cast<float>(glyph.bearing_x)) / width_ * scale;
+        float ypos = start_y - (glyph.y_offset + static_cast<float>(glyph.bearing_y)) / height_ * scale;
 
         float vertices[] = {
             xpos,     ypos,     0.0f, 0.0f,
@@ -234,7 +228,6 @@ void Renderer::draw_text(const std::vector<modules::GlyphData>& glyphs, float st
             xpos + w, ypos + h, 1.0f, 1.0f,
         };
 
-        // Only bind texture if it changed
         if (glyph.texture_id != last_tex) {
             glBindTexture(GL_TEXTURE_2D, glyph.texture_id);
             last_tex = glyph.texture_id;
@@ -243,14 +236,13 @@ void Renderer::draw_text(const std::vector<modules::GlyphData>& glyphs, float st
         glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices, GL_DYNAMIC_DRAW);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 
-        x += glyph.advance / (float)width_ * scale;
+        x += glyph.advance / static_cast<float>(width_) * scale;
     }
 }
 
 void Renderer::draw_line_strip(const float* points, size_t count, float r, float g, float b, float a, float line_width) {
     if (count < 4) return;
     size_t num_points = count / 2;
-    // Stack-alloc interleaved vertices (max 512 points = 2048 floats, ~8KB on stack)
     constexpr size_t MAX_POINTS = 512;
     if (num_points > MAX_POINTS) num_points = MAX_POINTS;
     float vertices[MAX_POINTS * 4];
@@ -281,7 +273,7 @@ void Renderer::draw_line_strip(const float* points, size_t count, float r, float
     glBindTexture(GL_TEXTURE_2D, white_texture_);
     glUniform1i(sampler_loc_, 0);
 
-    glDrawArrays(GL_LINE_STRIP, 0, num_points);
+    glDrawArrays(GL_LINE_STRIP, 0, static_cast<GLsizei>(num_points));
 }
 
 GLuint Renderer::compile_shader(GLenum type, const char* source) {
@@ -289,7 +281,7 @@ GLuint Renderer::compile_shader(GLenum type, const char* source) {
     glShaderSource(shader, 1, &source, nullptr);
     glCompileShader(shader);
 
-    GLint compiled;
+    GLint compiled = 0;
     glGetShaderiv(shader, GL_COMPILE_STATUS, &compiled);
     if (!compiled) {
         GLint infoLen = 0;
@@ -311,7 +303,7 @@ GLuint Renderer::link_program(GLuint vertex_shader, GLuint fragment_shader) {
     glAttachShader(program, fragment_shader);
     glLinkProgram(program);
 
-    GLint linked;
+    GLint linked = 0;
     glGetProgramiv(program, GL_LINK_STATUS, &linked);
     if (!linked) {
         GLint infoLen = 0;

@@ -1,35 +1,36 @@
-#include <iostream>
-#include <csignal>
 #include <atomic>
-#include <cmath>
-#include <thread>
 #include <chrono>
+#include <cmath>
+#include <csignal>
+#include <curl/curl.h>
+#include <iomanip>
+#include <iostream>
 #include <memory>
 #include <sstream>
-#include <iomanip>
+#include <thread>
 #include <vector>
-#include <curl/curl.h>
 
 #include "core/display_manager.hpp"
 #include "core/renderer.hpp"
-#include "utils/thread_pool.hpp"
-#include "modules/image_loader.hpp"
-#include "modules/text_renderer.hpp"
-#include "modules/weather_module.hpp"
-#include "modules/config_module.hpp"
-#include "modules/stock_module.hpp"
-#include "modules/screenshot_module.hpp"
-#include "modules/news_module.hpp"
-#include "modules/video_decoder.hpp"
-#include "modules/container_reader.hpp"
-#include "modules/input_module.hpp"
 #include "modules/camera_module.hpp"
+#include "modules/config_module.hpp"
 #include "modules/config_validator.hpp"
-#include "modules/performance_monitor.hpp"
 #include "modules/http_server_module.hpp"
-
+#include "modules/input_module.hpp"
+#include "modules/news_module.hpp"
+#include "modules/performance_monitor.hpp"
+#include "modules/screenshot_module.hpp"
+#include "modules/stock_module.hpp"
+#include "modules/text_renderer.hpp"
+#include "modules/video_decoder.hpp"
+#include "modules/weather_module.hpp"
+#include "utils/network_utils.hpp"
+#include "utils/thread_pool.hpp"
+#include "utils/time_utils.hpp"
 
 using namespace nuc_display;
+
+namespace {
 
 std::atomic<bool> g_running{true};
 std::atomic<bool> g_screenshot_requested{false};
@@ -43,48 +44,42 @@ void sigusr1_handler(int) {
     g_screenshot_requested = true;
 }
 
-static std::string format_uptime(double seconds_double) {
-    long long total_seconds = static_cast<long long>(seconds_double);
-    long long days = total_seconds / 86400;
-    long long hours = (total_seconds % 86400) / 3600;
-    long long minutes = (total_seconds % 3600) / 60;
-    long long seconds = total_seconds % 60;
+struct CurlGlobalGuard {
+    CurlGlobalGuard() { curl_global_init(CURL_GLOBAL_ALL); }
+    ~CurlGlobalGuard() { curl_global_cleanup(); }
+    CurlGlobalGuard(const CurlGlobalGuard&) = delete;
+    CurlGlobalGuard& operator=(const CurlGlobalGuard&) = delete;
+};
 
-    std::stringstream ss;
-    if (days > 0) {
-        ss << days << "d " << hours << "h";
-    } else if (hours > 0) {
-        ss << hours << "h " << minutes << "m";
-    } else if (minutes > 0) {
-        ss << minutes << "m " << seconds << "s";
-    } else {
-        ss << seconds << "s";
-    }
-    return ss.str();
-}
+struct NetworkRefreshState {
+    bool online = true;
+    bool force_immediate = false;
+    int failure_count = 0;
+    uint64_t task_gen = 0;
+    std::chrono::steady_clock::time_point next_attempt = std::chrono::steady_clock::now();
 
-static int parse_time_to_minutes(const std::string& time_str) {
-    if (time_str.length() != 5 || time_str[2] != ':') return -1;
-    try {
-        int h = std::stoi(time_str.substr(0, 2));
-        int m = std::stoi(time_str.substr(3, 2));
-        if (h < 0 || h > 23 || m < 0 || m > 59) return -1;
-        return h * 60 + m;
-    } catch (...) {
-        return -1;
+    void mark_success(std::chrono::steady_clock::time_point now, std::chrono::seconds normal_interval) {
+        online = true;
+        force_immediate = false;
+        failure_count = 0;
+        next_attempt = now + normal_interval;
     }
-}
 
-static bool is_in_power_save_range(int current_min, int start_min, int end_min) {
-    if (start_min == end_min) {
-        return false;
+    void mark_failure(std::chrono::steady_clock::time_point now) {
+        online = false;
+        if (force_immediate) {
+            force_immediate = false;
+            failure_count = 0;
+            next_attempt = now;
+            return;
+        }
+        int backoff_sec = std::min(30, 5 * (1 << std::min(failure_count, 3)));
+        failure_count++;
+        next_attempt = now + std::chrono::seconds(backoff_sec);
     }
-    if (start_min < end_min) {
-        return current_min >= start_min && current_min < end_min;
-    } else {
-        return current_min >= start_min || current_min < end_min;
-    }
-}
+};
+
+} // namespace
 
 int main(int argc, char** argv) {
     std::string config_path = "config.json";
@@ -106,10 +101,11 @@ int main(int argc, char** argv) {
         }
     }
 
-    curl_global_init(CURL_GLOBAL_ALL);
+    std::signal(SIGPIPE, SIG_IGN);
     std::signal(SIGINT, sigint_handler);
     std::signal(SIGTERM, sigint_handler);
     std::signal(SIGUSR1, sigusr1_handler);
+    CurlGlobalGuard curl_guard;
 
     std::cout << "Starting NUC Display Engine (C++23 Modernized)...\n";
 
@@ -117,16 +113,17 @@ int main(int argc, char** argv) {
     bool headless_mode = false;
     auto dm_result = core::DisplayManager::create();
     if (!dm_result) {
-        if (dm_result.error() == core::DisplayError::DrmConnectorFailed || dm_result.error() == core::DisplayError::DrmOpenFailed) {
+        if (dm_result.error() == core::DisplayError::DrmConnectorFailed ||
+            dm_result.error() == core::DisplayError::DrmOpenFailed) {
             std::cerr << "[Core] Display hardware not available. Entering Headless Mode (Logic Only).\n";
             headless_mode = true;
         } else {
-            std::cerr << "[Core] Failed to initialize Display Manager: " 
+            std::cerr << "[Core] Failed to initialize Display Manager: "
                       << core::error_to_string(dm_result.error()) << "\n";
             return 1;
         }
     }
-    
+
     std::unique_ptr<core::DisplayManager> display;
     if (!headless_mode) {
         display = std::move(dm_result.value());
@@ -155,123 +152,103 @@ int main(int argc, char** argv) {
     auto renderer = std::make_unique<core::Renderer>();
     if (!headless_mode) {
         renderer->init(display->width(), display->height());
-        
-        // Correction for flipped/rotated display as reported by user
-        // We can adjust these values if needed (0, 90, 180, 270)
-        renderer->set_rotation(0); 
-        renderer->set_flip(false, false); 
+
+        // Correction for flipped/rotated display (0, 90, 180, 270)
+        renderer->set_rotation(0);
+        renderer->set_flip(false, false);
     }
-    
+
     // Text Rendering
     auto text_renderer = std::make_unique<modules::TextRenderer>();
     if (auto res = text_renderer->load("assets/fonts/ubuntu.ttf"); !res) {
         std::cerr << "[Core] Failed to load Ubuntu font. Text rendering will fail.\n";
     }
 
-    // Weather Module
+    // Weather, Screenshot, Stock, News Modules
     auto weather_module = std::make_unique<modules::WeatherModule>();
     std::optional<modules::WeatherData> weather_data;
     auto screenshot_module = std::make_unique<modules::ScreenshotModule>();
-    
-    // Stock Module
+
     auto stock_module = std::make_unique<modules::StockModule>();
     for (const auto& s : app_config.stocks) {
         stock_module->add_symbol(s.symbol, s.name, s.currency_symbol);
     }
 
-    // News Module
     auto news_module = std::make_unique<modules::NewsModule>();
-
-    // Image Loading
-    auto image_loader = std::make_unique<modules::ImageLoader>();
 
     // Video Decoding (Hardware Accelerated) - Multi-instance support
     std::vector<std::unique_ptr<modules::VideoDecoder>> video_decoders;
-    std::vector<bool> video_started; // Track if key-triggered videos have been started
-    for (const auto& v_config : app_config.videos) {
-        if (!v_config.enabled || v_config.playlists.empty()) {
-            video_decoders.push_back(nullptr);
-            video_started.push_back(false);
-            if (!v_config.enabled) {
-                std::cout << "[Core] Video region index " << (video_decoders.size() - 1) << " is disabled.\n";
-            } else {
-                std::cerr << "[Core] No videos defined for a configured video region " << (video_decoders.size() - 1) << ".\n";
+    std::vector<bool> video_started;
+    auto init_video_decoders = [&](bool start_paused) {
+        for (size_t idx = 0; idx < app_config.videos.size(); ++idx) {
+            const auto& v_config = app_config.videos[idx];
+            if (!v_config.enabled || v_config.playlists.empty()) {
+                video_decoders.push_back(nullptr);
+                video_started.push_back(false);
+                if (!v_config.enabled) {
+                    std::cout << "[Core] Video region index " << idx << " is disabled.\n";
+                } else {
+                    std::cerr << "[Core] No videos defined for configured video region " << idx << ".\n";
+                }
+                continue;
             }
-            continue;
-        }
-        
-        auto decoder = std::make_unique<modules::VideoDecoder>();
-        if (display) {
+
+            auto decoder = std::make_unique<modules::VideoDecoder>();
+            if (display) {
 #ifdef PLATFORM_RPI
-            decoder->init_v4l2(display->drm_fd());
+                decoder->init_v4l2(display->drm_fd());
 #else
-            decoder->init_vaapi(display->drm_fd());
+                decoder->init_vaapi(display->drm_fd());
 #endif
-        }
-        decoder->set_audio_enabled(v_config.audio_enabled);
-        if (v_config.audio_enabled) {
-            decoder->init_audio(v_config.audio_device);
-        }
-        
-        // Only auto-start if start_trigger is "auto" (key == 0)
-        if (v_config.start_trigger_key == 0) {
-            decoder->load_playlist(v_config.playlists);
-            video_started.push_back(true);
-        } else {
-            std::cout << "[Core] Video region index " << (video_decoders.size()) << " waiting for key '" 
-                      << v_config.start_trigger_name << "' to start.\n";
-            video_started.push_back(false);
-        }
-        video_decoders.push_back(std::move(decoder));
-    }
+            }
+            decoder->set_audio_enabled(v_config.audio_enabled);
+            if (v_config.audio_enabled) {
+                decoder->init_audio(v_config.audio_device);
+            }
+            if (start_paused) {
+                decoder->set_paused(true, 0.0);
+            }
 
-    // Camera Modules (V4L2) - Multi-instance support with hot-plug
+            if (v_config.start_trigger_key == 0) {
+                decoder->load_playlist(v_config.playlists);
+                video_started.push_back(true);
+            } else {
+                std::cout << "[Core] Video region index " << idx << " waiting for key '"
+                          << v_config.start_trigger_name << "' to start.\n";
+                video_started.push_back(false);
+            }
+            video_decoders.push_back(std::move(decoder));
+        }
+    };
+    init_video_decoders(false);
+
+    // Camera Modules (V4L2) - aligned 1:1 with app_config.cameras indices
     std::vector<std::unique_ptr<modules::CameraModule>> cameras;
-    std::vector<modules::CameraConfig> camera_configs_copy; // Keep config copies for hot-plug retry
+    std::vector<modules::CameraConfig> camera_configs_copy;
     std::vector<std::chrono::steady_clock::time_point> camera_last_retry;
-    for (const auto& c_config : app_config.cameras) {
-        if (!c_config.enabled) continue;
-        auto cam = std::make_unique<modules::CameraModule>();
-        if (cam->open(c_config)) {
-            std::cout << "[Core] Camera opened: " << cam->device_name() 
-                      << " (" << cam->device_path() << ")\n";
-        } else {
-            std::cout << "[Core] Camera not available yet (will retry via hot-plug).\n";
+    auto init_cameras = [&]() {
+        auto init_tp = std::chrono::steady_clock::now();
+        for (const auto& c_config : app_config.cameras) {
+            camera_configs_copy.push_back(c_config);
+            camera_last_retry.push_back(init_tp);
+            if (!c_config.enabled) {
+                cameras.push_back(nullptr);
+                continue;
+            }
+            auto cam = std::make_unique<modules::CameraModule>();
+            if (cam->open(c_config)) {
+                std::cout << "[Core] Camera opened: " << cam->device_name()
+                          << " (" << cam->device_path() << ")\n";
+            } else {
+                std::cout << "[Core] Camera not available yet (will retry via hot-plug).\n";
+            }
+            cameras.push_back(std::move(cam));
         }
-        cameras.push_back(std::move(cam));
-        camera_configs_copy.push_back(c_config);
-        camera_last_retry.push_back(std::chrono::steady_clock::now());
-    }
+    };
+    init_cameras();
 
-    // Container Reader
-    auto container_reader = std::make_unique<modules::ContainerReader>();
-
-    std::cout << "[Modules] All modular components initialized (Architecture Ready).\n";
-
-    // 4. Initialize Thread Pool (Must be created AFTER modules so it is destroyed BEFORE them)
-    // This fixes Use-After-Free memory leaks on shutdown
-    utils::ThreadPool thread_pool(4);
-    std::cout << "[Core] Initialized Thread Pool.\n";
-
-    // 5. Initial Data Fetch
-    auto weather_task = thread_pool.enqueue([&weather_module, lat = app_config.location.lat, lon = app_config.location.lon, name = app_config.location.name]() {
-        return weather_module->fetch_current_weather(lat, lon, name);
-    });
-
-    auto stock_task = thread_pool.enqueue([&stock_module]() {
-        stock_module->update_all_data();
-    });
-
-    auto news_task = thread_pool.enqueue([&news_module, &app_config]() {
-        if (app_config.news.enabled) {
-            news_module->update_headlines(app_config.news.sources);
-        }
-    });
-
-    // Performance Monitor
+    // Performance Monitor & Input Module
     auto perf_monitor = std::make_unique<modules::PerformanceMonitor>();
-
-    // Input Module (Keyboard)
     auto input_module = std::make_unique<modules::InputModule>();
     input_module->start();
 
@@ -282,29 +259,92 @@ int main(int argc, char** argv) {
             input_module.get(),
             config_path,
             g_config_reload_requested,
-            http_server_port
+            http_server_port,
+            display ? static_cast<int>(display->width()) : 1920,
+            display ? static_cast<int>(display->height()) : 1080
         );
         http_server->start();
     }
     GLuint qr_texture = 0;
 
+    std::cout << "[Modules] All modular components initialized (Architecture Ready).\n";
 
-    auto last_weather_update = std::chrono::steady_clock::now();
-    auto last_stock_update = std::chrono::steady_clock::now();
-    auto last_news_update = std::chrono::steady_clock::now();
-    auto last_perf_update = std::chrono::steady_clock::now();
+    // 4. Separate Thread Pools (created AFTER modules so destroyed BEFORE them)
+    utils::ThreadPool video_pool(4);
+    utils::ThreadPool net_pool(3);
+    std::cout << "[Core] Initialized Video and Network Thread Pools.\n";
+
+    // 5. Async Task State
+    uint64_t config_generation = 0;
+
+    std::future<std::expected<modules::WeatherData, modules::WeatherError>> weather_task;
+    std::future<modules::StockUpdateStatus> stock_task;
+    std::future<bool> news_task;
+
+    NetworkRefreshState weather_state;
+    NetworkRefreshState stock_state;
+    NetworkRefreshState news_state;
+
+    auto launch_weather_task = [&](std::chrono::steady_clock::time_point now) {
+        weather_state.task_gen = config_generation;
+        weather_state.force_immediate = false;
+        weather_state.next_attempt = now + std::chrono::minutes(10);
+        weather_task = net_pool.enqueue(
+            [&weather_module, lat = app_config.location.lat, lon = app_config.location.lon,
+             name = app_config.location.name]() {
+                return weather_module->fetch_current_weather(lat, lon, name);
+            });
+    };
+
+    auto launch_stock_task = [&](std::chrono::steady_clock::time_point now) {
+        stock_state.task_gen = config_generation;
+        stock_state.force_immediate = false;
+        stock_state.next_attempt = now + std::chrono::minutes(5);
+        stock_task = net_pool.enqueue([&stock_module]() {
+            return stock_module->update_all_data();
+        });
+    };
+
+    auto launch_news_task = [&](std::chrono::steady_clock::time_point now) {
+        news_state.task_gen = config_generation;
+        news_state.force_immediate = false;
+        news_state.next_attempt = now + std::chrono::minutes(15);
+        bool enabled = app_config.news.enabled;
+        auto sources = app_config.news.sources;
+        news_task = net_pool.enqueue([&news_module, enabled, sources = std::move(sources)]() {
+            if (!enabled) {
+                return true;
+            }
+            return news_module->update_headlines(sources);
+        });
+    };
+
+    auto startup_tp = std::chrono::steady_clock::now();
+    launch_weather_task(startup_tp);
+    launch_stock_task(startup_tp);
+    launch_news_task(startup_tp);
+
+    auto last_perf_update = startup_tp;
+    auto last_net_check = startup_tp;
+    auto last_config_error_log = startup_tp;
+    bool prev_net_up = utils::has_network_connectivity();
+    std::string prev_local_ip = utils::get_primary_local_ip();
+
     int page_flip_failure_count = 0;
-    auto program_start_time = std::chrono::steady_clock::now();
-
-    bool weather_online = true;
-    bool stock_online = true;
-    bool news_online = true;
+    auto program_start_time = startup_tp;
 
     // Multi-video background tasks
     std::vector<std::future<std::expected<void, modules::MediaError>>> video_process_tasks(video_decoders.size());
+    auto wait_video_task = [&](size_t idx) {
+        if (idx < video_process_tasks.size() && video_process_tasks[idx].valid()) {
+            try {
+                video_process_tasks[idx].get();
+            } catch (...) {}
+        }
+    };
+
     bool videos_hidden = false;
     bool screen_blanked = false;
-    auto last_config_error_log = std::chrono::steady_clock::now();
 
     std::cout << "--- Starting main loop ---" << std::endl;
 
@@ -313,105 +353,62 @@ int main(int argc, char** argv) {
         if (g_config_reload_requested) {
             std::cout << "[Core] Config reload requested. Reloading...\n";
             g_config_reload_requested = false;
-            
-            auto app_config_res = config_module->load_or_create_config(config_path);
-            if (app_config_res) {
-                // Wait for all video processing tasks to complete
-                for (auto& task : video_process_tasks) {
-                    if (task.valid()) {
-                        try { task.get(); } catch (...) {}
-                    }
+
+            auto new_cfg_res = config_module->load_or_create_config(config_path);
+            if (new_cfg_res) {
+                for (size_t i = 0; i < video_process_tasks.size(); ++i) {
+                    wait_video_task(i);
                 }
-                
-                // Clear existing video decoders and cameras
+
                 video_decoders.clear();
                 video_started.clear();
                 video_process_tasks.clear();
-                
+
                 for (auto& cam : cameras) {
                     if (cam) cam->close();
                 }
                 cameras.clear();
                 camera_configs_copy.clear();
                 camera_last_retry.clear();
-                
-                // Assign new configuration
-                app_config = app_config_res.value();
-                
-                // Validate new configuration
-                auto config_errors = modules::ConfigValidator::validate(app_config);
+
+                app_config = new_cfg_res.value();
+                config_errors = modules::ConfigValidator::validate(app_config);
                 if (!config_errors.empty()) {
                     std::cerr << "[Config] Reloaded configuration has " << config_errors.size() << " validation error(s):\n";
                     for (const auto& err : config_errors) {
                         std::cerr << "  - " << err << "\n";
                     }
                 }
-                
+
+                ++config_generation;
+
                 // Re-initialize stocks
                 stock_module->clear_symbols();
                 for (const auto& s : app_config.stocks) {
                     stock_module->add_symbol(s.symbol, s.name, s.currency_symbol);
                 }
-                stock_task = thread_pool.enqueue([&stock_module]() {
-                    stock_module->update_all_data();
-                });
-                
-                // Re-initialize weather & news
-                weather_task = thread_pool.enqueue([&weather_module, lat = app_config.location.lat, lon = app_config.location.lon, name = app_config.location.name]() {
-                    return weather_module->fetch_current_weather(lat, lon, name);
-                });
-                news_task = thread_pool.enqueue([&news_module, &app_config]() {
-                    if (app_config.news.enabled) {
-                        news_module->update_headlines(app_config.news.sources);
-                    }
-                });
-                
-                // Re-initialize video decoders
-                for (const auto& v_config : app_config.videos) {
-                    if (!v_config.enabled || v_config.playlists.empty()) {
-                        video_decoders.push_back(nullptr);
-                        video_started.push_back(false);
-                        continue;
-                    }
-                    
-                    auto decoder = std::make_unique<modules::VideoDecoder>();
-                    if (display) {
-#ifdef PLATFORM_RPI
-                        decoder->init_v4l2(display->drm_fd());
-#else
-                        decoder->init_vaapi(display->drm_fd());
-#endif
-                    }
-                    decoder->set_audio_enabled(v_config.audio_enabled);
-                    if (v_config.audio_enabled) {
-                        decoder->init_audio(v_config.audio_device);
-                    }
-                    
-                    if (v_config.start_trigger_key == 0) {
-                        decoder->load_playlist(v_config.playlists);
-                        video_started.push_back(true);
-                    } else {
-                        video_started.push_back(false);
-                    }
-                    video_decoders.push_back(std::move(decoder));
-                }
+
+                auto reload_now = std::chrono::steady_clock::now();
+                weather_state.next_attempt = reload_now;
+                weather_state.failure_count = 0;
+                weather_state.force_immediate = true;
+
+                stock_state.next_attempt = reload_now;
+                stock_state.failure_count = 0;
+                stock_state.force_immediate = true;
+
+                news_state.next_attempt = reload_now;
+                news_state.failure_count = 0;
+                news_state.force_immediate = true;
+
+                if (!weather_task.valid()) launch_weather_task(reload_now);
+                if (!stock_task.valid()) launch_stock_task(reload_now);
+                if (!news_task.valid()) launch_news_task(reload_now);
+
+                init_video_decoders(screen_blanked);
                 video_process_tasks.resize(video_decoders.size());
-                
-                // Re-initialize cameras
-                for (const auto& c_config : app_config.cameras) {
-                    if (!c_config.enabled) continue;
-                    auto cam = std::make_unique<modules::CameraModule>();
-                    if (cam->open(c_config)) {
-                        std::cout << "[Core] Camera opened: " << cam->device_name() 
-                                  << " (" << cam->device_path() << ")\n";
-                    } else {
-                        std::cout << "[Core] Camera not available yet (will retry via hot-plug).\n";
-                    }
-                    cameras.push_back(std::move(cam));
-                    camera_configs_copy.push_back(c_config);
-                    camera_last_retry.push_back(std::chrono::steady_clock::now());
-                }
-                
+                init_cameras();
+
                 std::cout << "[Core] Configuration reloaded successfully.\n";
             } else {
                 std::cerr << "[Core] Failed to reload config from " << config_path << "\n";
@@ -421,32 +418,32 @@ int main(int argc, char** argv) {
         auto now_p = std::chrono::steady_clock::now();
         double render_time_sec = std::chrono::duration<double>(now_p - program_start_time).count();
 
-
         // --- CHECK POWER SAVE SCHEDULE ---
         bool should_blank = false;
         if (app_config.power_save.enabled) {
             auto wall_now = std::chrono::system_clock::now();
             std::time_t now_c = std::chrono::system_clock::to_time_t(wall_now);
-            struct tm *parts = std::localtime(&now_c);
-            int current_min = parts->tm_hour * 60 + parts->tm_min;
-            
-            int start_min = parse_time_to_minutes(app_config.power_save.start_time);
-            int end_min = parse_time_to_minutes(app_config.power_save.end_time);
-            
+            struct tm parts = utils::local_time_safe(now_c);
+            int current_min = parts.tm_hour * 60 + parts.tm_min;
+
+            int start_min = utils::parse_time_to_minutes(app_config.power_save.start_time);
+            int end_min = utils::parse_time_to_minutes(app_config.power_save.end_time);
+
             if (start_min >= 0 && end_min >= 0) {
-                should_blank = is_in_power_save_range(current_min, start_min, end_min);
+                should_blank = utils::is_in_power_save_range(current_min, start_min, end_min);
             }
         }
-        
+
         if (should_blank) {
             if (!screen_blanked) {
                 std::cout << "[Main] Schedule matches power-save window. Blanking display.\n";
                 if (!headless_mode && display) {
                     display->set_power_save(true);
                 }
-                for (auto& decoder : video_decoders) {
-                    if (decoder) {
-                        decoder->set_paused(true, render_time_sec);
+                for (size_t i = 0; i < video_decoders.size(); ++i) {
+                    if (video_decoders[i]) {
+                        wait_video_task(i);
+                        video_decoders[i]->set_paused(true, render_time_sec);
                     }
                 }
                 screen_blanked = true;
@@ -460,9 +457,10 @@ int main(int argc, char** argv) {
                 if (!headless_mode && display) {
                     display->set_power_save(false);
                 }
-                for (auto& decoder : video_decoders) {
-                    if (decoder) {
-                        decoder->set_paused(videos_hidden, render_time_sec);
+                for (size_t i = 0; i < video_decoders.size(); ++i) {
+                    if (video_decoders[i]) {
+                        wait_video_task(i);
+                        video_decoders[i]->set_paused(videos_hidden, render_time_sec);
                     }
                 }
                 screen_blanked = false;
@@ -478,9 +476,10 @@ int main(int argc, char** argv) {
             if (app_config.global_keys.hide_videos && code == *app_config.global_keys.hide_videos) {
                 videos_hidden = !videos_hidden;
                 std::cout << "[Core] Videos " << (videos_hidden ? "HIDDEN" : "SHOWN") << "\n";
-                for (auto& decoder : video_decoders) {
-                    if (decoder) {
-                        decoder->set_paused(videos_hidden, render_time_sec);
+                for (size_t i = 0; i < video_decoders.size(); ++i) {
+                    if (video_decoders[i]) {
+                        wait_video_task(i);
+                        video_decoders[i]->set_paused(videos_hidden, render_time_sec);
                     }
                 }
             }
@@ -493,6 +492,7 @@ int main(int argc, char** argv) {
 
                 // Start trigger (Toggle)
                 if (v_config.start_trigger_key > 0 && code == v_config.start_trigger_key) {
+                    wait_video_task(i);
                     if (!video_started[i]) {
                         std::cout << "[Core] Key trigger: Starting video " << i << "\n";
                         decoder->load_playlist(v_config.playlists);
@@ -507,18 +507,22 @@ int main(int argc, char** argv) {
                 // Navigation keys
                 if (v_config.keys.next && code == *v_config.keys.next) {
                     std::cout << "[Core] Key: Next video for decoder " << i << "\n";
+                    wait_video_task(i);
                     decoder->next_video();
                 }
                 if (v_config.keys.prev && code == *v_config.keys.prev) {
                     std::cout << "[Core] Key: Prev video for decoder " << i << "\n";
+                    wait_video_task(i);
                     decoder->prev_video();
                 }
                 if (v_config.keys.skip_forward && code == *v_config.keys.skip_forward) {
                     std::cout << "[Core] Key: Skip forward for decoder " << i << "\n";
+                    wait_video_task(i);
                     decoder->skip_forward(2.0);
                 }
                 if (v_config.keys.skip_backward && code == *v_config.keys.skip_backward) {
                     std::cout << "[Core] Key: Skip backward for decoder " << i << "\n";
+                    wait_video_task(i);
                     decoder->skip_backward(2.0);
                 }
             }
@@ -533,15 +537,19 @@ int main(int argc, char** argv) {
             if (app_config.stock_keys.next_chart && code == *app_config.stock_keys.next_chart) {
                 stock_module->next_chart();
             }
+            if (app_config.stock_keys.prev_chart && code == *app_config.stock_keys.prev_chart) {
+                stock_module->prev_chart();
+            }
         }
 
         // --- POLL HTTP VIDEO TRIGGERS ---
         if (http_server) {
             while (auto opt_idx = http_server->pop_video_trigger()) {
                 int i = *opt_idx;
-                if (i >= 0 && i < (int)video_decoders.size()) {
+                if (i >= 0 && i < static_cast<int>(video_decoders.size())) {
                     auto& decoder = video_decoders[i];
                     if (decoder) {
+                        wait_video_task(static_cast<size_t>(i));
                         auto& v_config = app_config.videos[i];
                         if (!video_started[i]) {
                             std::cout << "[Core] Web trigger: Starting video " << i << "\n";
@@ -556,169 +564,175 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        
-        // --- CHECK WEATHER UPDATES (Every 10 mins) ---
+
         auto now = std::chrono::steady_clock::now();
-        if (std::chrono::duration_cast<std::chrono::minutes>(now - last_weather_update).count() >= 10) {
-            weather_task = thread_pool.enqueue([&weather_module, lat = app_config.location.lat, lon = app_config.location.lon, name = app_config.location.name]() {
-                return weather_module->fetch_current_weather(lat, lon, name);
-            });
-            last_weather_update = now;
+
+        // --- NETWORK CONNECTIVITY & DNS RECOVERY POLLING (Every 2s) ---
+        if (now - last_net_check >= std::chrono::seconds(2)) {
+            last_net_check = now;
+            bool net_up = utils::has_network_connectivity();
+            std::string cur_ip = utils::get_primary_local_ip();
+            if ((net_up && !prev_net_up) || (net_up && cur_ip != prev_local_ip)) {
+                std::cout << "[Network] Connectivity restored or interface changed (IP: " << cur_ip
+                          << "). Refreshing DNS & triggering immediate update.\n";
+                utils::refresh_dns_resolver();
+
+                weather_state.next_attempt = now;
+                weather_state.failure_count = 0;
+                weather_state.force_immediate = true;
+
+                stock_state.next_attempt = now;
+                stock_state.failure_count = 0;
+                stock_state.force_immediate = true;
+
+                news_state.next_attempt = now;
+                news_state.failure_count = 0;
+                news_state.force_immediate = true;
+            }
+            prev_net_up = net_up;
+            prev_local_ip = cur_ip;
         }
 
+        // --- CHECK WEATHER UPDATES (Single in-flight, completion-based backoff) ---
         if (weather_task.valid() && weather_task.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
             auto result = weather_task.get();
-            if (result) {
+            if (weather_state.task_gen != config_generation) {
+                weather_state.next_attempt = now;
+            } else if (result) {
                 weather_data = result.value();
-                weather_online = true;
-                std::cout << "[Weather] Updated: " << weather_data->temperature << "°C, " << weather_data->description << "\n";
+                weather_state.mark_success(now, std::chrono::minutes(10));
+                std::cout << "[Weather] Updated: " << weather_data->temperature << "°C, "
+                          << weather_data->description << "\n";
             } else {
-                weather_online = false;
-                std::cerr << "[Weather] Update failed (Network Error)\n";
+                weather_state.mark_failure(now);
+                std::cerr << "[Weather] Update failed (retry in "
+                          << std::chrono::duration_cast<std::chrono::seconds>(weather_state.next_attempt - now).count()
+                          << "s)\n";
             }
         }
-
-        // --- CHECK STOCK UPDATES (Every 5 mins, or 30s if failed) ---
-        bool stocks_empty = stock_module->is_empty();
-        int stock_retry_min = stocks_empty ? 0 : 5;
-        int stock_retry_sec = stocks_empty ? 30 : 0;
-        
-        if (std::chrono::duration_cast<std::chrono::minutes>(now - last_stock_update).count() >= stock_retry_min &&
-            std::chrono::duration_cast<std::chrono::seconds>(now - last_stock_update).count() >= stock_retry_sec) {
-            stock_task = thread_pool.enqueue([&stock_module]() {
-                stock_module->update_all_data();
-            });
-            last_stock_update = now;
+        if (!weather_task.valid() && now >= weather_state.next_attempt) {
+            launch_weather_task(now);
         }
 
+        // --- CHECK STOCK UPDATES (Single in-flight, completion-based backoff, preserves cache) ---
         if (stock_task.valid() && stock_task.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            modules::StockUpdateStatus status = modules::StockUpdateStatus::Failed;
             try {
-                stock_task.get();
-                stock_online = true;
-                // std::cout << "[Stock] Data Updated.\n";
+                status = stock_task.get();
             } catch (...) {
-                stock_online = false;
-                std::cerr << "[Stock] Update failed\n";
+                status = modules::StockUpdateStatus::Failed;
+            }
+            if (stock_state.task_gen != config_generation) {
+                stock_state.next_attempt = now;
+            } else if (status == modules::StockUpdateStatus::Success) {
+                stock_state.mark_success(now, std::chrono::minutes(5));
+            } else {
+                stock_state.mark_failure(now);
+                std::cerr << "[Stock] Update "
+                          << (status == modules::StockUpdateStatus::Partial ? "partially failed" : "failed")
+                          << " (retry in "
+                          << std::chrono::duration_cast<std::chrono::seconds>(stock_state.next_attempt - now).count()
+                          << "s)\n";
             }
         }
-
-        // --- CHECK NEWS UPDATES (Every 15 mins, or 60s if failed) ---
-        bool news_empty = news_module->is_empty();
-        int news_retry_min = news_empty ? 0 : 15;
-        int news_retry_sec = news_empty ? 60 : 0;
-
-        if (std::chrono::duration_cast<std::chrono::minutes>(now - last_news_update).count() >= news_retry_min &&
-            std::chrono::duration_cast<std::chrono::seconds>(now - last_news_update).count() >= news_retry_sec) {
-            news_task = thread_pool.enqueue([&news_module, &app_config]() {
-                if (app_config.news.enabled) {
-                    news_module->update_headlines(app_config.news.sources);
-                }
-            });
-            last_news_update = now;
+        if (!stock_task.valid() && now >= stock_state.next_attempt) {
+            launch_stock_task(now);
         }
+
+        // --- CHECK NEWS UPDATES (Single in-flight, completion-based backoff) ---
         if (news_task.valid() && news_task.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            bool ok = false;
             try {
-                news_task.get();
-                news_online = true;
+                ok = news_task.get();
             } catch (...) {
-                news_online = false;
+                ok = false;
             }
+            if (news_state.task_gen != config_generation) {
+                news_state.next_attempt = now;
+            } else if (ok) {
+                news_state.mark_success(now, std::chrono::minutes(15));
+            } else {
+                news_state.mark_failure(now);
+                std::cerr << "[News] Update failed (retry in "
+                          << std::chrono::duration_cast<std::chrono::seconds>(news_state.next_attempt - now).count()
+                          << "s)\n";
+            }
+        }
+        if (!news_task.valid() && now >= news_state.next_attempt) {
+            launch_news_task(now);
         }
 
         // --- CHECK PERFORMANCE LOG (Every 30s) ---
-        if (std::chrono::duration_cast<std::chrono::seconds>(now - last_perf_update).count() >= 30) {
+        if (now - last_perf_update >= std::chrono::seconds(30)) {
             perf_monitor->update();
             perf_monitor->log();
             last_perf_update = now;
         }
 
+        // Periodically log config errors if running degraded
+        if (!config_errors.empty() && now - last_config_error_log >= std::chrono::seconds(30)) {
+            std::cerr << "[Config] Reminder: " << config_errors.size() << " validation error(s) present.\n";
+            last_config_error_log = now;
+        }
+
         // --- RENDER DASHBOARD ---
-        // (render_time_sec is calculated at loop start)
-        
-        if (weather_data) {
-            weather_module->render(*renderer, *text_renderer, weather_data.value(), render_time_sec);
-        } else {
-            // Offline placeholder: show time, date, separator + "Waiting for data..."
+        if (!headless_mode) {
             renderer->clear(0.05f, 0.05f, 0.07f, 1.0f);
-            
-            // Draw vertical separator even in offline mode
-            float sep_pts[] = { 0.405f, 0.03f, 0.405f, 0.97f };
-            renderer->draw_line_strip(sep_pts, 4, 0.2f, 0.2f, 0.25f, 0.6f, 1.0f);
-            
-            // Time & Date (always available — uses system clock)
-            auto wall_now = std::chrono::system_clock::now();
-            std::time_t now_c = std::chrono::system_clock::to_time_t(wall_now);
-            struct tm *parts = std::localtime(&now_c);
-            
-            std::stringstream time_ss;
-            time_ss << std::put_time(parts, "%H:%M");
-            text_renderer->set_pixel_size(0, 100);
-            if (auto glyphs = text_renderer->shape_text(time_ss.str())) {
-                renderer->draw_text(glyphs.value(), 0.03f, 0.10f, 1.0f);
-            }
-            
-            std::stringstream date_ss;
-            date_ss << std::put_time(parts, "%a, %b %d") << " | Up: " << format_uptime(render_time_sec);
-            text_renderer->set_pixel_size(0, 28);
-            if (auto glyphs = text_renderer->shape_text(date_ss.str())) {
-                renderer->draw_text(glyphs.value(), 0.03f, 0.15f, 1.0f, 0.5f, 0.5f, 0.5f, 1.0f);
-            }
-            
-            // Placeholder messages
-            text_renderer->set_pixel_size(0, 32);
-            if (auto glyphs = text_renderer->shape_text("Waiting for weather data...")) {
-                renderer->draw_text(glyphs.value(), 0.03f, 0.45f, 1.0f, 0.4f, 0.4f, 0.4f, 1.0f);
-            }
-            if (auto glyphs = text_renderer->shape_text("Waiting for stock data...")) {
-                renderer->draw_text(glyphs.value(), 0.42f, 0.45f, 1.0f, 0.4f, 0.4f, 0.4f, 1.0f);
-            }
-            
-            // Retry weather faster when offline (every 10s)
-            if (std::chrono::duration_cast<std::chrono::seconds>(now - last_weather_update).count() >= 10) {
-                weather_task = thread_pool.enqueue([&weather_module, lat = app_config.location.lat, lon = app_config.location.lon, name = app_config.location.name]() {
-                    return weather_module->fetch_current_weather(lat, lon, name);
-                });
-                last_weather_update = now;
-            }
-
-            // Periodically log config errors if running degraded
-            if (!config_errors.empty() && std::chrono::duration_cast<std::chrono::seconds>(now - last_config_error_log).count() >= 30) {
-                std::cerr << "[Config] Reminder: " << config_errors.size() << " validation error(s) present.\n";
-                last_config_error_log = now;
-            }
         }
 
-        // Status Indicators for the User
-        if (!weather_online || !stock_online || !news_online) {
-            text_renderer->set_pixel_size(0, 18);
-            if (auto glyphs = text_renderer->shape_text("Network Trouble: Reconnecting...")) {
-                renderer->draw_text(glyphs.value(), 0.42f, 0.96f, 1.0f, 1.0f, 0.4f, 0.4f, 0.8f);
-            }
-        }
-
-        // Stocks and News render independently — they have their own data/placeholders
-        // --- LAYOUT-DRIVEN RENDERING ---
-        // Iterate over the layout array: first entry drawn first (behind), last drawn last (on top)
+        // Layout-driven rendering: first entry drawn first (behind), last drawn last (on top)
         for (const auto& layer : app_config.layout) {
             switch (layer.type) {
-                case modules::LayoutType::Weather:
-                    // Weather is rendered as part of the weather_data check above (lines 336-387)
-                    // It's already drawn — skip here to avoid double-rendering
+                case modules::LayoutType::Weather: {
+                    if (headless_mode) break;
+                    if (weather_data) {
+                        weather_module->render(*renderer, *text_renderer, weather_data.value(), render_time_sec);
+                    } else {
+                        float sep_pts[] = { 0.405f, 0.03f, 0.405f, 0.97f };
+                        renderer->draw_line_strip(sep_pts, 4, 0.2f, 0.2f, 0.25f, 0.6f, 1.0f);
+
+                        auto wall_now = std::chrono::system_clock::now();
+                        std::time_t now_c = std::chrono::system_clock::to_time_t(wall_now);
+                        struct tm parts = utils::local_time_safe(now_c);
+
+                        std::stringstream time_ss;
+                        time_ss << std::put_time(&parts, "%H:%M");
+                        text_renderer->set_pixel_size(0, 100);
+                        if (auto glyphs = text_renderer->shape_text(time_ss.str())) {
+                            renderer->draw_text(glyphs.value(), 0.03f, 0.10f, 1.0f);
+                        }
+
+                        std::stringstream date_ss;
+                        date_ss << std::put_time(&parts, "%a, %b %d") << " | Up: "
+                                << utils::format_uptime(render_time_sec);
+                        text_renderer->set_pixel_size(0, 28);
+                        if (auto glyphs = text_renderer->shape_text(date_ss.str())) {
+                            renderer->draw_text(glyphs.value(), 0.03f, 0.15f, 1.0f, 0.5f, 0.5f, 0.5f, 1.0f);
+                        }
+
+                        text_renderer->set_pixel_size(0, 32);
+                        if (auto glyphs = text_renderer->shape_text("Waiting for weather data...")) {
+                            renderer->draw_text(glyphs.value(), 0.03f, 0.45f, 1.0f, 0.4f, 0.4f, 0.4f, 1.0f);
+                        }
+                    }
                     break;
+                }
 
                 case modules::LayoutType::Stocks:
-                    stock_module->render(*renderer, *text_renderer, render_time_sec);
+                    if (!headless_mode) {
+                        stock_module->render(*renderer, *text_renderer, render_time_sec);
+                    }
                     break;
 
                 case modules::LayoutType::News:
-                    if (app_config.news.enabled) {
+                    if (!headless_mode && app_config.news.enabled) {
                         news_module->render(*renderer, *text_renderer, 0.03f, 0.80f, 0.36f, 0.18f, render_time_sec);
                     }
                     break;
 
                 case modules::LayoutType::Video: {
                     int vi = layer.video_index;
-                    if (vi < 0 || vi >= (int)video_decoders.size()) break;
+                    if (vi < 0 || vi >= static_cast<int>(video_decoders.size())) break;
 
                     auto& decoder = video_decoders[vi];
                     if (!decoder) break;
@@ -730,10 +744,9 @@ int main(int argc, char** argv) {
                             auto res = task.get();
                             (void)res;
                         }
-                        
-                        // Only process decoding if the video is started and not hidden
+
                         if (video_started[vi] && !videos_hidden && decoder->is_loaded()) {
-                            task = thread_pool.enqueue([&decoder, render_time_sec]() {
+                            task = video_pool.enqueue([&decoder, render_time_sec]() {
                                 return decoder->process(render_time_sec);
                             });
                         }
@@ -751,13 +764,13 @@ int main(int argc, char** argv) {
                             sw = v_config.playlists[p_idx].src_w;
                             sh = v_config.playlists[p_idx].src_h;
                         }
-                        bool playing = decoder->render(*renderer, display->egl_display(), 
+                        bool playing = decoder->render(*renderer, display->egl_display(),
                                                        sx, sy, sw, sh,
-                                                       v_config.x, v_config.y, 
-                                                       v_config.w, v_config.h, 
+                                                       v_config.x, v_config.y,
+                                                       v_config.w, v_config.h,
                                                        render_time_sec);
                         if (!playing) {
-                            if (task.valid()) task.get();
+                            wait_video_task(static_cast<size_t>(vi));
                             decoder->next_video();
                         }
                     }
@@ -766,10 +779,11 @@ int main(int argc, char** argv) {
 
                 case modules::LayoutType::Camera: {
                     int ci = layer.camera_index;
-                    if (ci < 0 || ci >= (int)cameras.size()) break;
+                    if (ci < 0 || ci >= static_cast<int>(cameras.size())) break;
 
                     auto& cam = cameras[ci];
-                    
+                    if (!cam) break;
+
                     if (cam->is_open()) {
                         bool alive = cam->capture_frame();
                         if (!alive) {
@@ -786,9 +800,9 @@ int main(int argc, char** argv) {
                         }
                     } else {
                         // Hot-plug retry every 5s
-                        if (std::chrono::duration_cast<std::chrono::seconds>(now - camera_last_retry[ci]).count() >= 5) {
+                        if (now - camera_last_retry[ci] >= std::chrono::seconds(5)) {
                             if (cam->open(camera_configs_copy[ci])) {
-                                std::cout << "[Core] Camera " << ci << " reconnected: " 
+                                std::cout << "[Core] Camera " << ci << " reconnected: "
                                           << cam->device_name() << "\n";
                             }
                             camera_last_retry[ci] = now;
@@ -798,82 +812,91 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        // ALSA is now processed iteratively inside video_decoder->render() via packet interleaving
 
-        // --- DRAW CONFIG PORTAL URL & QR CODE ---
-        if (!headless_mode && http_server) {
-            if (http_server->has_qr_code_updates()) {
-                auto qr_img = http_server->get_qr_code_image();
-                if (qr_img.size > 0) {
-                    if (qr_texture > 0) {
-                        renderer->delete_texture(qr_texture);
-                    }
-                    qr_texture = renderer->create_texture(qr_img.rgba_pixels.data(), qr_img.size, qr_img.size, 4);
-                }
-            }
-
-            if (qr_texture > 0) {
-                float aspect = (float)renderer->width() / renderer->height();
-                float qr_w = 0.035f;
-                float qr_h = qr_w * aspect;
-                
-                float right_margin = 0.97f;
-                float qr_x = right_margin - qr_w;
-                float qr_y = 0.06f;
-                
-                renderer->draw_quad(qr_texture, qr_x, qr_y, qr_w, qr_h);
-                
-                text_renderer->set_pixel_size(0, 18);
-                std::string portal_text = "Config Portal: " + http_server->get_web_address();
-                if (auto glyphs = text_renderer->shape_text(portal_text)) {
-                    float text_w = 0.0f;
-                    for (const auto& g : glyphs.value()) {
-                        text_w += g.advance / (float)renderer->width();
-                    }
-                    float text_x = right_margin - text_w;
-                    float text_y = 0.035f;
-                    renderer->draw_text(glyphs.value(), text_x, text_y, 1.0f, 0.4f, 0.7f, 1.0f, 0.8f);
-                }
-            }
-        }
-
-        // Manual screenshot trigger via SIGUSR1
-        if (g_screenshot_requested) {
-            if (auto cap_res = screenshot_module->capture(display->width(), display->height()); cap_res) {
-                screenshot_module->save("manual_screenshot.png");
-                std::cout << "[Core] Manual screenshot saved to manual_screenshot.png\n";
-            }
-            g_screenshot_requested = false;
-        }
-
-        // --- SWAP BUFFERS ---
         if (!headless_mode) {
+            // Status Indicators for the User
+            if (!weather_state.online || !stock_state.online || (app_config.news.enabled && !news_state.online)) {
+                text_renderer->set_pixel_size(0, 18);
+                if (auto glyphs = text_renderer->shape_text("Network Trouble: Reconnecting...")) {
+                    renderer->draw_text(glyphs.value(), 0.42f, 0.96f, 1.0f, 1.0f, 0.4f, 0.4f, 0.8f);
+                }
+            }
+
+            // Draw Config Portal URL & QR Code
+            if (http_server) {
+                if (http_server->has_qr_code_updates()) {
+                    auto qr_img = http_server->get_qr_code_image();
+                    if (qr_img.size > 0) {
+                        if (qr_texture > 0) {
+                            renderer->delete_texture(qr_texture);
+                        }
+                        qr_texture = renderer->create_texture(qr_img.rgba_pixels.data(), qr_img.size, qr_img.size, 4);
+                    }
+                }
+
+                if (qr_texture > 0) {
+                    float aspect = static_cast<float>(renderer->width()) / static_cast<float>(renderer->height());
+                    float qr_w = 0.035f;
+                    float qr_h = qr_w * aspect;
+
+                    float right_margin = 0.97f;
+                    float qr_x = right_margin - qr_w;
+                    float qr_y = 0.06f;
+
+                    renderer->draw_quad(qr_texture, qr_x, qr_y, qr_w, qr_h);
+
+                    text_renderer->set_pixel_size(0, 18);
+                    std::string portal_text = "Config Portal: " + http_server->get_web_address();
+                    if (auto glyphs = text_renderer->shape_text(portal_text)) {
+                        float text_w = 0.0f;
+                        for (const auto& g : glyphs.value()) {
+                            text_w += g.advance / static_cast<float>(renderer->width());
+                        }
+                        float text_x = right_margin - text_w;
+                        float text_y = 0.035f;
+                        renderer->draw_text(glyphs.value(), text_x, text_y, 1.0f, 0.4f, 0.7f, 1.0f, 0.8f);
+                    }
+                }
+            }
+
+            // Manual screenshot trigger via SIGUSR1
+            if (g_screenshot_requested) {
+                if (display) {
+                    if (auto cap_res = screenshot_module->capture(display->width(), display->height()); cap_res) {
+                        screenshot_module->save("manual_screenshot.png");
+                        std::cout << "[Core] Manual screenshot saved to manual_screenshot.png\n";
+                    }
+                }
+                g_screenshot_requested = false;
+            }
+
+            // --- SWAP BUFFERS & PAGE FLIP ---
             display->swap_buffers();
 
-            // --- PAGE FLIP ---
             if (!display->page_flip()) {
                 page_flip_failure_count++;
                 if (page_flip_failure_count % 60 == 0) {
-                    std::cerr << "[Core] Warning: DRM Page Flip failed " << page_flip_failure_count << " times consecutively. "
+                    std::cerr << "[Core] Warning: DRM Page Flip failed " << page_flip_failure_count
+                              << " times consecutively. "
                               << "This usually means DRM master was lost or a process conflict exists.\n";
                 }
                 if (page_flip_failure_count > 600) {
                     std::cerr << "[Core] Fatal: DRM Page Flip persistent failure. Exiting.\n";
                     g_running = false;
                 }
-                
-                // Transient failure (e.g., after screenshot). Don't exit — just skip this frame.
-                // Still process DRM events in case a flip was already pending.
+
                 display->process_drm_events(16);
                 std::this_thread::sleep_for(std::chrono::milliseconds(16));
                 continue;
             }
-            page_flip_failure_count = 0; // Reset on success
+            page_flip_failure_count = 0;
 
-            // --- PROCESS KMS EVENTS (VSYNC) ---
-            display->process_drm_events(100); 
+            display->process_drm_events(100);
         } else {
-            // Headless sleep to prevent pinning CPU
+            if (g_screenshot_requested) {
+                std::cerr << "[Core] Manual screenshot ignored in headless mode.\n";
+                g_screenshot_requested = false;
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(33)); // ~30fps heartbeat
         }
     }
@@ -885,6 +908,5 @@ int main(int argc, char** argv) {
     if (qr_texture > 0 && renderer) {
         renderer->delete_texture(qr_texture);
     }
-    curl_global_cleanup();
     return 0;
 }

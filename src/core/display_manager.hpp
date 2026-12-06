@@ -1,9 +1,9 @@
 #pragma once
 
+#include <expected>
+#include <memory>
 #include <string>
 #include <vector>
-#include <memory>
-#include <expected>
 
 #include <xf86drm.h>
 #include <xf86drmMode.h>
@@ -35,10 +35,9 @@ std::string error_to_string(DisplayError err);
 class DisplayManager {
 public:
     static std::expected<std::unique_ptr<DisplayManager>, DisplayError> create();
-    
+
     ~DisplayManager();
-    
-    // Non-copyable, non-movable for safety
+
     DisplayManager(const DisplayManager&) = delete;
     DisplayManager& operator=(const DisplayManager&) = delete;
     DisplayManager(DisplayManager&&) = delete;
@@ -59,25 +58,27 @@ public:
 
 private:
     DisplayManager() = default;
-    
+
     std::expected<void, DisplayError> init_drm();
     std::expected<void, DisplayError> init_gbm();
     std::expected<void, DisplayError> init_egl();
-    
-    static void page_flip_handler(int fd, unsigned int frame, unsigned int sec, unsigned int usec, void *data);
+
+    static void page_flip_handler(int fd, unsigned int frame, unsigned int sec, unsigned int usec, void* data);
 
     // DRM State
     int drm_fd_ = -1;
     drmModeRes* drm_resources_ = nullptr;
     drmModeConnector* drm_connector_ = nullptr;
     drmModeEncoder* drm_encoder_ = nullptr;
+    drmModeCrtc* saved_crtc_ = nullptr;
     drmModeModeInfo mode_{};
     uint32_t crtc_id_ = 0;
 
     // GBM State
     struct gbm_device* gbm_dev_ = nullptr;
     struct gbm_surface* gbm_surface_ = nullptr;
-    
+    uint32_t gbm_format_ = GBM_FORMAT_XRGB8888;
+
     // Page Flip State
     struct gbm_bo* current_bo_ = nullptr;
     uint32_t current_fb_ = 0;

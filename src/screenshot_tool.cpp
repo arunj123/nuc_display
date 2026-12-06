@@ -1,15 +1,15 @@
-#include <iostream>
-#include <fstream>
-#include <string>
-#include <vector>
 #include <csignal>
-#include <unistd.h>
 #include <dirent.h>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <unistd.h>
 
 int find_pid_by_name(const std::string& name) {
     DIR* dir = opendir("/proc");
     if (!dir) return -1;
 
+    pid_t self_pid = getpid();
     struct dirent* entry;
     while ((entry = readdir(dir)) != nullptr) {
         if (entry->d_type != DT_DIR) continue;
@@ -17,17 +17,27 @@ int find_pid_by_name(const std::string& name) {
         std::string pid_str = entry->d_name;
         if (pid_str.find_first_not_of("0123456789") != std::string::npos) continue;
 
+        int pid = 0;
+        try {
+            pid = std::stoi(pid_str);
+        } catch (...) {
+            continue;
+        }
+        if (pid == self_pid) continue;
+
         std::string cmdline_path = "/proc/" + pid_str + "/cmdline";
         std::ifstream cmdline_file(cmdline_path);
         if (!cmdline_file.is_open()) continue;
 
         std::string cmdline;
         std::getline(cmdline_file, cmdline, '\0');
-        
-        // Check for exact name or path match
-        if (cmdline.find(name) != std::string::npos) {
+        if (cmdline.empty()) continue;
+
+        size_t slash = cmdline.find_last_of('/');
+        std::string basename = (slash == std::string::npos) ? cmdline : cmdline.substr(slash + 1);
+        if (basename == name) {
             closedir(dir);
-            return std::stoi(pid_str);
+            return pid;
         }
     }
 

@@ -32,16 +32,28 @@ jobs:
           nlohmann-json3-dev \
           gcovr valgrind ffmpeg
 
-    - name: Configure and Build
+    - name: Configure and Build (Debug)
       run: |
         cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
-        cmake --build build --config Debug
+        cmake --build build --config Debug -j"$(nproc)"
 
     - name: Run Logic Tests (Mocks)
       working-directory: build
       run: ctest --output-on-failure
 
-  # TIER 2: Hardware Regression on the NUC
+    - name: Run Memory Leak Checks (Cloud Valgrind)
+      working-directory: build
+      run: |
+        valgrind --leak-check=full --error-exitcode=1 ./tests/test_utils
+        valgrind --leak-check=full --error-exitcode=1 ./tests/test_modules
+        valgrind --leak-check=full --error-exitcode=1 ./tests/test_video_decoder
+
+    - name: Verify Release Build
+      run: |
+        cmake -S . -B build_release -DCMAKE_BUILD_TYPE=Release
+        cmake --build build_release -j"$(nproc)"
+
+  # TIER 2: Hardware Regression & Safe Release Deployment on the NUC
   hardware_regression_nuc:
     runs-on: self-hosted
     needs: build_and_test_cloud
@@ -60,20 +72,22 @@ jobs:
     - name: Pause Production Service
       run: echo "${NUC_PASSWORD}" | sudo -S systemctl stop nuc_display.service || true
 
-    - name: Configure and Build
+    - name: Configure and Build (Debug)
       run: |
         cmake -S . -B build_hw -DCMAKE_BUILD_TYPE=Debug
-        cmake --build build_hw --config Debug
+        cmake --build build_hw --config Debug -j"$(nproc)"
 
     - name: Run Hardware Tests
       working-directory: build_hw
       run: |
+        ./tests/test_utils
         ./tests/test_video_decoder
         ./tests/test_modules
 
     - name: Run Memory Leak Checks (Unit Tests)
       working-directory: build_hw
       run: |
+        valgrind --leak-check=full --error-exitcode=1 ./tests/test_utils
         valgrind --leak-check=full --error-exitcode=1 ./tests/test_video_decoder
         valgrind --leak-check=full --error-exitcode=1 ./tests/test_modules
 
@@ -85,17 +99,43 @@ jobs:
       working-directory: build_hw
       run: echo "${NUC_PASSWORD}" | sudo -S valgrind --leak-check=full --show-leak-kinds=definite --errors-for-leak-kinds=definite --error-exitcode=1 --trace-children=yes ./tests/test_integration
 
-    - name: Deploy to Production Path
+    - name: Build Release Binaries for Production
       run: |
-        mkdir -p /home/arun/projects/nuc_display/build
-        cp build_hw/nuc_display /home/arun/projects/nuc_display/build/nuc_display
-        cp config.json /home/arun/projects/nuc_display/config.json
-        cp -r assets /home/arun/projects/nuc_display/
-        cp nuc_display.service /home/arun/projects/nuc_display/nuc_display.service
+        cmake -S . -B build_release -DCMAKE_BUILD_TYPE=Release
+        cmake --build build_release --target nuc_display screenshot_tool -j"$(nproc)"
+
+    - name: Deploy Atomically to Production Path
+      run: |
+        PROD_DIR="/home/arun/projects/nuc_display"
+        mkdir -p "${PROD_DIR}/build"
+        cp build_release/nuc_display "${PROD_DIR}/build/nuc_display.new"
+        chmod +x "${PROD_DIR}/build/nuc_display.new"
+        mv -f "${PROD_DIR}/build/nuc_display.new" "${PROD_DIR}/build/nuc_display"
+
+        cp build_release/screenshot_tool "${PROD_DIR}/build/screenshot_tool.new"
+        chmod +x "${PROD_DIR}/build/screenshot_tool.new"
+        mv -f "${PROD_DIR}/build/screenshot_tool.new" "${PROD_DIR}/build/screenshot_tool"
+
+        if [ ! -f "${PROD_DIR}/config.json" ]; then
+          cp config.json "${PROD_DIR}/config.json"
+        fi
+        cp -r assets "${PROD_DIR}/"
+        cp nuc_display.service "${PROD_DIR}/nuc_display.service"
 
     - name: Restart Production Service
       if: always()
       run: echo "${NUC_PASSWORD}" | sudo -S systemctl restart nuc_display.service || true
+
+    - name: Verify Production Service Health
+      if: success()
+      run: |
+        sleep 3
+        if ! systemctl is-active --quiet nuc_display.service; then
+          echo "ERROR: nuc_display.service is not active after deployment!"
+          echo "${NUC_PASSWORD}" | sudo -S journalctl -u nuc_display.service -n 50 --no-pager || true
+          exit 1
+        fi
+        echo "nuc_display.service is active and healthy."
 
     - name: Fix Workspace Permissions (Post-Cleanup)
       if: always()

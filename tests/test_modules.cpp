@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 #include <curl/curl.h>
+#include <nlohmann/json.hpp>
 #include "modules/image_loader.hpp"
 #include "modules/text_renderer.hpp"
 
@@ -754,6 +755,398 @@ TEST(HttpServerModuleTest, VideoTriggerAPI) {
     EXPECT_TRUE(err_res.contains("error"));
     
     server.stop();
+}
+
+#include "utils/time_utils.hpp"
+#include <iomanip>
+#include <sstream>
+
+namespace {
+
+static std::string weather_test_url(float lat, float lon) {
+    std::stringstream ss;
+    ss << std::fixed << std::setprecision(6)
+       << "https://api.open-meteo.com/v1/forecast?latitude=" << lat
+       << "&longitude=" << lon
+       << "&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m,visibility,apparent_temperature,uv_index"
+       << "&daily=sunrise,sunset&timezone=auto";
+    return ss.str();
+}
+
+static std::string stock_1d_url(const std::string& symbol) {
+    return "https://query1.finance.yahoo.com/v8/finance/chart/" + symbol + "?range=1d&interval=5m";
+}
+
+static std::string make_yahoo_chart_json(double price, double p1, double p2, double prev_close) {
+    nlohmann::json j = {
+        {"chart", {
+            {"result", {{
+                {"meta", {
+                    {"regularMarketPrice", price},
+                    {"chartPreviousClose", prev_close}
+                }},
+                {"indicators", {
+                    {"quote", {{
+                        {"close", {p1, p2}}
+                    }}}
+                }}
+            }}}
+        }}
+    };
+    return j.dump();
+}
+
+static std::string socket_http_request_with_headers(
+    const std::string& method, int port, const std::string& path,
+    const std::string& body, const std::vector<std::string>& extra_headers,
+    long* response_code, std::string* raw_headers_out) {
+    int sock = -1;
+    struct sockaddr_in serv_addr{};
+    serv_addr.sin_family = AF_INET;
+    serv_addr.sin_port = htons(static_cast<uint16_t>(port));
+    inet_pton(AF_INET, "127.0.0.1", &serv_addr.sin_addr);
+
+    for (int attempt = 0; attempt < 25; ++attempt) {
+        sock = socket(AF_INET, SOCK_STREAM, 0);
+        if (sock < 0) return "";
+        if (connect(sock, reinterpret_cast<struct sockaddr*>(&serv_addr), sizeof(serv_addr)) == 0) {
+            break;
+        }
+        close(sock);
+        sock = -1;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    if (sock < 0) return "";
+
+    std::stringstream req;
+    req << method << " " << path << " HTTP/1.1\r\n"
+        << "Host: 127.0.0.1:" << port << "\r\n"
+        << "Connection: close\r\n";
+    for (const auto& h : extra_headers) {
+        req << h << "\r\n";
+    }
+    if (!body.empty()) {
+        req << "Content-Length: " << body.length() << "\r\n";
+    }
+    req << "\r\n" << body;
+
+    std::string req_str = req.str();
+    send(sock, req_str.data(), req_str.size(), 0);
+
+    std::string response;
+    char buffer[4096];
+    ssize_t n = 0;
+    while ((n = recv(sock, buffer, sizeof(buffer), 0)) > 0) {
+        response.append(buffer, static_cast<size_t>(n));
+    }
+    close(sock);
+
+    size_t header_end = response.find("\r\n\r\n");
+    if (header_end == std::string::npos) return "";
+
+    std::string headers = response.substr(0, header_end);
+    std::string resp_body = response.substr(header_end + 4);
+    if (raw_headers_out) *raw_headers_out = headers;
+    if (response_code) {
+        size_t status_pos = headers.find("HTTP/1.1 ");
+        if (status_pos != std::string::npos && status_pos + 12 <= headers.size()) {
+            *response_code = std::stol(headers.substr(status_pos + 9, 3));
+        }
+    }
+    return resp_body;
+}
+
+} // namespace
+
+TEST(TimeUtilsTest, ParseAndPowerSaveRange) {
+    using namespace nuc_display::utils;
+    EXPECT_EQ(parse_time_to_minutes("00:00"), 0);
+    EXPECT_EQ(parse_time_to_minutes("23:59"), 23 * 60 + 59);
+    EXPECT_EQ(parse_time_to_minutes("25:00"), -1);
+    EXPECT_EQ(parse_time_to_minutes("12:ab"), -1);
+    EXPECT_EQ(parse_time_to_minutes("9:00"), -1);
+
+    EXPECT_FALSE(is_in_power_save_range(600, 600, 600));
+    EXPECT_TRUE(is_in_power_save_range(650, 600, 700));
+    EXPECT_FALSE(is_in_power_save_range(700, 600, 700));
+    EXPECT_TRUE(is_in_power_save_range(1410, 23 * 60, 7 * 60));
+    EXPECT_TRUE(is_in_power_save_range(60, 23 * 60, 7 * 60));
+    EXPECT_FALSE(is_in_power_save_range(720, 23 * 60, 7 * 60));
+
+    EXPECT_EQ(format_uptime(45.0), "45s");
+    EXPECT_EQ(format_uptime(125.0), "2m 5s");
+    EXPECT_EQ(format_uptime(7260.0), "2h 1m");
+    EXPECT_EQ(format_uptime(90000.0), "1d 1h");
+}
+
+TEST(WeatherModuleTest, FetchCurrentWeatherSuccessAndErrors) {
+    g_curl_mock.reset();
+    WeatherModule module;
+    const float lat = 49.42f;
+    const float lon = 11.08f;
+    const std::string url = weather_test_url(lat, lon);
+
+    g_curl_mock.mock_responses[url] = R"({
+        "current": {
+            "temperature_2m": 18.5,
+            "relative_humidity_2m": 62.0,
+            "weather_code": 66,
+            "wind_speed_10m": 14.0,
+            "visibility": null,
+            "apparent_temperature": null,
+            "uv_index": null
+        },
+        "daily": {
+            "sunrise": ["2026-06-01T05:12"],
+            "sunset": ["2026-06-01T21:18"]
+        }
+    })";
+
+    auto ok = module.fetch_current_weather(lat, lon, "Nurnberg");
+    ASSERT_TRUE(ok.has_value());
+    EXPECT_FLOAT_EQ(ok->temperature, 18.5f);
+    EXPECT_EQ(ok->city, "Nurnberg");
+    EXPECT_EQ(ok->sunrise, "05:12");
+    EXPECT_EQ(ok->sunset, "21:18");
+    EXPECT_EQ(ok->icon_path, "assets/weather/rain.png");
+
+    // HTTP 500 -> NetworkError
+    g_curl_mock.mock_http_codes[url] = 500;
+    auto err500 = module.fetch_current_weather(lat, lon, "Nurnberg");
+    ASSERT_FALSE(err500.has_value());
+    EXPECT_EQ(err500.error(), WeatherError::NetworkError);
+
+    // Missing temperature_2m -> ParseError
+    g_curl_mock.mock_http_codes[url] = 200;
+    g_curl_mock.mock_responses[url] = R"({"current": {"relative_humidity_2m": 50.0}})";
+    auto err_inv = module.fetch_current_weather(lat, lon, "Nurnberg");
+    ASSERT_FALSE(err_inv.has_value());
+    EXPECT_EQ(err_inv.error(), WeatherError::ParseError);
+
+    // Extended WMO icon mappings
+    EXPECT_EQ(module.get_weather_icon_filename(56), "assets/weather/drizzle.png");
+    EXPECT_EQ(module.get_weather_icon_filename(77), "assets/weather/snow.png");
+    EXPECT_EQ(module.get_weather_icon_filename(80), "assets/weather/rain.png");
+    EXPECT_EQ(module.get_weather_icon_filename(85), "assets/weather/snow.png");
+}
+
+TEST(StockModuleTest, WifiOutagePreservesCacheAndRecovers) {
+    g_curl_mock.reset();
+    StockModule module;
+    module.add_symbol("AAPL", "Apple", "$");
+    module.add_symbol("MSFT", "Microsoft", "$");
+
+    const std::string aapl_url = stock_1d_url("AAPL");
+    const std::string msft_url = stock_1d_url("MSFT");
+
+    g_curl_mock.mock_responses[aapl_url] = make_yahoo_chart_json(180.0, 178.0, 180.0, 175.0);
+    g_curl_mock.mock_responses[msft_url] = make_yahoo_chart_json(420.0, 415.0, 420.0, 410.0);
+
+    // 1. Healthy initial fetch populates cache
+    EXPECT_EQ(module.update_all_data(), StockUpdateStatus::Success);
+    EXPECT_FALSE(module.is_empty());
+
+    // 2. Full WiFi outage must return Failed while keeping cached data intact
+    g_curl_mock.mock_errors[aapl_url] = CURLE_COULDNT_RESOLVE_HOST;
+    EXPECT_EQ(module.update_all_data(), StockUpdateStatus::Failed);
+    EXPECT_FALSE(module.is_empty());
+
+    // 3. Partial recovery (AAPL back, MSFT timed out) -> Partial + preserves data
+    g_curl_mock.mock_errors.erase(aapl_url);
+    g_curl_mock.mock_errors[msft_url] = CURLE_OPERATION_TIMEDOUT;
+    EXPECT_EQ(module.update_all_data(), StockUpdateStatus::Partial);
+    EXPECT_FALSE(module.is_empty());
+
+    // 4. Full recovery -> Success
+    g_curl_mock.mock_errors.erase(msft_url);
+    EXPECT_EQ(module.update_all_data(), StockUpdateStatus::Success);
+    EXPECT_FALSE(module.is_empty());
+
+    // Symbol sanitization & prev_chart()
+    EXPECT_EQ(StockModule::sanitize_symbol_filename("../etc"), "");
+    EXPECT_EQ(StockModule::sanitize_symbol_filename("a/b"), "");
+    EXPECT_EQ(StockModule::sanitize_symbol_filename("^GSPC"), "^GSPC");
+    EXPECT_EQ(StockModule::sanitize_symbol_filename("BRK.B"), "BRK.B");
+
+    module.prev_chart();
+    EXPECT_TRUE(module.is_manual_mode());
+}
+
+TEST(NewsModuleTest, MultiFeedEntitiesOutageAndRecovery) {
+    g_curl_mock.reset();
+    NewsModule module;
+    const std::string u1 = "https://example.com/rss1.xml";
+    const std::string u2 = "https://example.com/rss2.xml";
+
+    g_curl_mock.mock_responses[u1] =
+        "<rss><channel><item><title><![CDATA[Tech &amp; Markets: Apple&#39;s Q1 &#x2019;26]]></title></item></channel></rss>";
+    g_curl_mock.mock_responses[u2] =
+        "<rss><channel><item><title>Fed Holds Rates Steady</title></item></channel></rss>";
+
+    ASSERT_TRUE(module.update_headlines({u1, u2}));
+    EXPECT_FALSE(module.is_empty());
+
+    // Outage must return false and preserve cached headlines
+    g_curl_mock.mock_errors[u1] = CURLE_COULDNT_CONNECT;
+    g_curl_mock.mock_errors[u2] = CURLE_COULDNT_CONNECT;
+    EXPECT_FALSE(module.update_headlines({u1, u2}));
+    EXPECT_FALSE(module.is_empty());
+
+    // Recovery returns true
+    g_curl_mock.mock_errors.clear();
+    EXPECT_TRUE(module.update_headlines({u1, u2}));
+}
+
+TEST_F(ConfigModuleTest, SaveConfigPreservesLayoutAndFields) {
+    AppConfig cfg;
+    cfg.location = {"Berlin", 52.52f, 13.405f};
+    cfg.stocks.push_back({"SAP.DE", "SAP SE", "€"});
+    VideoConfig v;
+    v.enabled = true;
+    v.playlists = {PlaylistItemConfig("assets/media/a.mp4")};
+    cfg.videos.push_back(v);
+    CameraConfig c;
+    c.enabled = true;
+    c.device = "/dev/video0";
+    cfg.cameras.push_back(c);
+    cfg.layout = {
+        {LayoutType::Weather, -1, -1},
+        {LayoutType::Video, 0, -1},
+        {LayoutType::Camera, -1, 0},
+        {LayoutType::Stocks, -1, -1}
+    };
+
+    ConfigModule mod;
+    mod.save_config(cfg, test_file_);
+
+    auto loaded = mod.load_or_create_config(test_file_);
+    ASSERT_TRUE(loaded.has_value());
+    EXPECT_EQ(loaded->location.name, "Berlin");
+    ASSERT_EQ(loaded->layout.size(), 4u);
+    EXPECT_EQ(loaded->layout[1].type, LayoutType::Video);
+    EXPECT_EQ(loaded->layout[1].video_index, 0);
+    EXPECT_EQ(loaded->layout[2].type, LayoutType::Camera);
+    EXPECT_EQ(loaded->layout[2].camera_index, 0);
+}
+
+TEST(ConfigValidatorTest, SharedTriggerAndExtendedBoundsValidation) {
+    AppConfig config;
+    config.location = {"Test", 0.0f, 0.0f};
+    config.stocks.push_back({"AAPL", "Apple", "$"});
+
+    VideoConfig v1;
+    v1.enabled = true;
+    v1.playlists = {"a.mp4"};
+    v1.start_trigger_key = 25; // KEY_P shared trigger
+    VideoConfig v2 = v1;
+    config.videos.push_back(v1);
+    config.videos.push_back(v2);
+
+    // Sharing start_trigger between videos is valid
+    EXPECT_TRUE(ConfigValidator::validate(config).empty());
+
+    // Conflicting start_trigger with navigation key is invalid
+    config.stock_keys.next_stock = 25;
+    EXPECT_FALSE(ConfigValidator::validate(config).empty());
+    config.stock_keys.next_stock = std::nullopt;
+
+    // x + w > 1.0 rejected
+    config.videos[0].x = 0.6f;
+    config.videos[0].w = 0.6f;
+    EXPECT_FALSE(ConfigValidator::validate(config).empty());
+    config.videos[0].x = 0.0f;
+    config.videos[0].w = 0.5f;
+
+    // Power save invalid strings
+    config.power_save.enabled = true;
+    config.power_save.start_time = "25:99";
+    config.power_save.end_time = "12:ab";
+    EXPECT_GE(ConfigValidator::validate(config).size(), 2u);
+    config.power_save.enabled = false;
+
+    // Out of bounds layout indices
+    config.layout.push_back({LayoutType::Video, 5, -1});
+    config.layout.push_back({LayoutType::Camera, -1, 2});
+    EXPECT_GE(ConfigValidator::validate(config).size(), 2u);
+}
+
+TEST(HttpServerModuleTest, SecurityRangeAndAtomicConfigRollback) {
+    InputModule input;
+    std::atomic<bool> reload_flag{false};
+
+    std::string tmp_cfg = "/tmp/test_http_cfg_" + std::to_string(getpid()) + ".json";
+    {
+        std::ofstream out(tmp_cfg);
+        out << R"({"location":{"name":"ValidCity","lat":10.0,"lon":20.0},"stocks":[{"symbol":"AAPL","name":"Apple","currency_symbol":"$"}],"videos":[]})";
+    }
+
+    const int port = 19991;
+    HttpServerModule server(&input, tmp_cfg, reload_flag, port, 1280, 720);
+    server.start();
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+
+    long code = 0;
+    std::string headers;
+
+    // 1. /api/display returns configured display resolution
+    std::string disp = socket_http_request_with_headers("GET", port, "/api/display", "", {}, &code, &headers);
+    EXPECT_EQ(code, 200);
+    auto disp_json = nlohmann::json::parse(disp);
+    EXPECT_EQ(disp_json["width"], 1280);
+    EXPECT_EQ(disp_json["height"], 720);
+
+    // 2. Path traversal blocked with 403
+    socket_http_request_with_headers("GET", port, "/api/media/download?file=../../etc/passwd", "", {}, &code, &headers);
+    EXPECT_EQ(code, 403);
+
+    // 3. Case-insensitive upload headers + Range 206 partial content
+    const std::string upload_name = "range_test_payload.txt";
+    const std::string upload_path = "assets/media/" + upload_name;
+    std::remove(upload_path.c_str());
+
+    const std::string payload = "0123456789ABCDEFGHIJ";
+    socket_http_request_with_headers(
+        "POST", port, "/api/upload", payload,
+        {"x-filename: " + upload_name}, &code, &headers);
+    EXPECT_EQ(code, 200);
+
+    std::string slice = socket_http_request_with_headers(
+        "GET", port, "/api/media/download?file=" + upload_name, "",
+        {"range: bytes=0-9"}, &code, &headers);
+    EXPECT_EQ(code, 206);
+    EXPECT_EQ(slice, "0123456789");
+    EXPECT_THAT(headers, ::testing::HasSubstr("Content-Range: bytes 0-9/20"));
+    std::remove(upload_path.c_str());
+
+    // 4. Atomic POST /api/config rollback on validation failure
+    std::string bad_cfg = R"({"location":{"name":"BadCity","lat":999.0,"lon":0.0},"stocks":[]})";
+    socket_http_request_with_headers(
+        "POST", port, "/api/config", bad_cfg,
+        {"content-type: application/json"}, &code, &headers);
+    EXPECT_EQ(code, 400);
+    EXPECT_FALSE(reload_flag.load());
+
+    std::ifstream verify_in(tmp_cfg);
+    std::string on_disk((std::istreambuf_iterator<char>(verify_in)), std::istreambuf_iterator<char>());
+    EXPECT_THAT(on_disk, ::testing::HasSubstr("ValidCity"));
+
+    server.stop();
+    std::remove(tmp_cfg.c_str());
+}
+
+TEST(ImageLoaderTest, CorruptJpegReturnsDecodeErrorSafely) {
+    const std::string bad_jpg = "/tmp/corrupt_test_" + std::to_string(getpid()) + ".jpg";
+    {
+        std::ofstream out(bad_jpg, std::ios::binary);
+        const unsigned char bytes[] = {0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xDE, 0xAD, 0xBE, 0xEF};
+        out.write(reinterpret_cast<const char*>(bytes), sizeof(bytes));
+    }
+
+    ImageLoader loader;
+    auto res = loader.load(bad_jpg);
+    EXPECT_FALSE(res.has_value());
+    EXPECT_EQ(res.error(), MediaError::DecodeFailed);
+    std::remove(bad_jpg.c_str());
 }
 
 int main(int argc, char **argv) {

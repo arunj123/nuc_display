@@ -6,30 +6,33 @@ namespace nuc_display::modules {
 ContainerReader::ContainerReader() {
     this->packet_ = av_packet_alloc();
 }
-    
+
 ContainerReader::~ContainerReader() {
     if (this->packet_) {
         av_packet_free(&this->packet_);
     }
+    this->close();
+}
+
+void ContainerReader::close() {
     if (this->format_ctx_) {
         avformat_close_input(&this->format_ctx_);
+        this->format_ctx_ = nullptr;
     }
 }
 
 std::expected<void, MediaError> ContainerReader::open(const std::string& filepath) {
     std::cout << "ContainerReader: Opening " << filepath << " using FFmpeg (Architecture Ready)\n";
-    
-    // Close any previously opened container to prevent double-open segfault
-    if (this->format_ctx_) {
-        avformat_close_input(&this->format_ctx_);
-        this->format_ctx_ = nullptr;
-    }
-    
+
+    this->close();
+
     if (avformat_open_input(&this->format_ctx_, filepath.c_str(), nullptr, nullptr) != 0) {
+        this->format_ctx_ = nullptr;
         return std::unexpected(MediaError::FileNotFound);
     }
-    
+
     if (avformat_find_stream_info(this->format_ctx_, nullptr) < 0) {
+        this->close();
         return std::unexpected(MediaError::DecodeFailed);
     }
 
@@ -69,6 +72,20 @@ AVRational ContainerReader::get_stream_timebase(int stream_index) const {
         return AVRational{0, 1};
     }
     return this->format_ctx_->streams[stream_index]->time_base;
+}
+
+AVRational ContainerReader::get_video_framerate(int stream_index) const {
+    if (!this->format_ctx_ || stream_index < 0 || stream_index >= static_cast<int>(this->format_ctx_->nb_streams)) {
+        return AVRational{0, 1};
+    }
+    AVStream* st = this->format_ctx_->streams[stream_index];
+    if (st->avg_frame_rate.num > 0 && st->avg_frame_rate.den > 0) {
+        return st->avg_frame_rate;
+    }
+    if (st->r_frame_rate.num > 0 && st->r_frame_rate.den > 0) {
+        return st->r_frame_rate;
+    }
+    return AVRational{0, 1};
 }
 
 std::expected<AVPacket*, MediaError> ContainerReader::read_packet() {
