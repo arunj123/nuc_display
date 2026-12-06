@@ -151,6 +151,18 @@ TEST_F(VideoDecoderTest, AlsaHwParamsFailure) {
     EXPECT_TRUE(res.has_value()); // The video should still load even if audio setup fails
 }
 
+// 9. Verify VideoDecoder destructor closes opened ALSA PCM handle
+TEST_F(VideoDecoderTest, DestructorClosesAlsaPcm) {
+    {
+        VideoDecoder decoder;
+        decoder.set_audio_enabled(true);
+        decoder.init_audio("default");
+        ASSERT_TRUE(decoder.load(test_video_path_).has_value());
+        EXPECT_EQ(g_alsa_mock.state, PcmState::PREPARED);
+    }
+    EXPECT_EQ(g_alsa_mock.state, PcmState::CLOSED);
+}
+
 int main(int argc, char **argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

@@ -21,6 +21,7 @@
 #include <functional>
 #include <filesystem>
 #include <nlohmann/json.hpp>
+#include "utils/time_utils.hpp"
 
 #include <unistd.h>
 #include <fcntl.h>
@@ -114,7 +115,19 @@ private:
 // Test Config Generator
 // ============================================================================
 
-static const char* TEST_CONFIG_PATH = "/tmp/nuc_integ_config.json";
+static std::string g_test_config_path;
+
+static std::string create_temp_config_path() {
+    std::string tmpl = "/tmp/nuc_integ_config_XXXXXX";
+    std::vector<char> buf(tmpl.begin(), tmpl.end());
+    buf.push_back('\0');
+    int fd = mkstemp(buf.data());
+    if (fd >= 0) {
+        close(fd);
+        return std::string(buf.data());
+    }
+    return "/tmp/nuc_integ_config_" + std::to_string(getpid()) + ".json";
+}
 
 static std::string get_project_root() {
     // Try to find the project root relative to the binary
@@ -143,9 +156,12 @@ static bool generate_test_config() {
         return false;
     }
 
-    std::ofstream f(TEST_CONFIG_PATH);
+    if (g_test_config_path.empty()) {
+        g_test_config_path = create_temp_config_path();
+    }
+    std::ofstream f(g_test_config_path);
     if (!f.is_open()) {
-        std::cerr << "[Config] Cannot write to " << TEST_CONFIG_PATH << "\n";
+        std::cerr << "[Config] Cannot write to " << g_test_config_path << "\n";
         return false;
     }
 
@@ -197,7 +213,7 @@ static bool generate_test_config() {
     }
 })";
     f.close();
-    std::cout << "[Config] Generated test config at " << TEST_CONFIG_PATH << "\n";
+    std::cout << "[Config] Generated test config at " << g_test_config_path << "\n";
     return true;
 }
 
@@ -243,7 +259,7 @@ static ScenarioResult run_scenario(
     if (pid == 0) {
         // Child: exec the nuc_display binary with the temporary test config path
         // This avoids overwriting the real config.json in the current directory
-        execl(binary_path.c_str(), binary_path.c_str(), "--config", TEST_CONFIG_PATH, nullptr);
+        execl(binary_path.c_str(), binary_path.c_str(), "--config", g_test_config_path.c_str(), nullptr);
         
         // If exec fails:
         std::cerr << "[Child] Failed to exec " << binary_path << ": " << strerror(errno) << "\n";
@@ -430,22 +446,6 @@ static void scenario_clean_shutdown(UinputInjector& inj) {
 // Main
 // ============================================================================
 
-static int parse_time_to_minutes(const std::string& time_str) {
-    int h = 0, m = 0;
-    if (std::sscanf(time_str.c_str(), "%d:%d", &h, &m) == 2) {
-        return h * 60 + m;
-    }
-    return -1;
-}
-
-static bool is_in_power_save_range(int current_min, int start_min, int end_min) {
-    if (start_min < end_min) {
-        return current_min >= start_min && current_min < end_min;
-    } else {
-        return current_min >= start_min || current_min < end_min;
-    }
-}
-
 static void check_and_wake_screen() {
     std::string root = get_project_root();
     std::string config_path = root + "/config.json";
@@ -483,13 +483,13 @@ static void check_and_wake_screen() {
 
     auto wall_now = std::chrono::system_clock::now();
     std::time_t now_c = std::chrono::system_clock::to_time_t(wall_now);
-    struct tm *parts = std::localtime(&now_c);
-    int current_min = parts->tm_hour * 60 + parts->tm_min;
+    struct tm parts = nuc_display::utils::local_time_safe(now_c);
+    int current_min = parts.tm_hour * 60 + parts.tm_min;
 
-    int start_min = parse_time_to_minutes(start_time);
-    int end_min = parse_time_to_minutes(end_time);
+    int start_min = nuc_display::utils::parse_time_to_minutes(start_time);
+    int end_min = nuc_display::utils::parse_time_to_minutes(end_time);
 
-    if (start_min >= 0 && end_min >= 0 && is_in_power_save_range(current_min, start_min, end_min)) {
+    if (start_min >= 0 && end_min >= 0 && nuc_display::utils::is_in_power_save_range(current_min, start_min, end_min)) {
         std::cout << "[Test] Screen is off due to scheduled off range (" << start_time << " - " << end_time << "). Waking it up!\n";
         
         // 1. Unblank via fb0/blank sysfs
@@ -533,7 +533,9 @@ int main(int argc, char** argv) {
     bool service_was_active = false;
     if (std::system("systemctl is-active --quiet nuc_display") == 0) {
         std::cout << "[Test] nuc_display service is active. Stopping it to release DRM master...\n";
-        std::system("systemctl stop nuc_display");
+        if (std::system("systemctl stop nuc_display") != 0) {
+            std::cerr << "[Test] Warning: systemctl stop nuc_display returned non-zero.\n";
+        }
         service_was_active = true;
     }
 
@@ -616,7 +618,9 @@ int main(int argc, char** argv) {
     }
 
     // Cleanup
-    std::filesystem::remove(TEST_CONFIG_PATH);
+    if (!g_test_config_path.empty()) {
+        std::filesystem::remove(g_test_config_path);
+    }
 
     // Summary
     std::cout << "\n========================================\n";
@@ -635,7 +639,9 @@ int main(int argc, char** argv) {
     
     if (service_was_active) {
         std::cout << "[Test] Restarting nuc_display service...\n";
-        std::system("systemctl start nuc_display");
+        if (std::system("systemctl start nuc_display") != 0) {
+            std::cerr << "[Test] Warning: systemctl start nuc_display returned non-zero.\n";
+        }
     }
     
     return (failed > 0) ? 1 : 0;

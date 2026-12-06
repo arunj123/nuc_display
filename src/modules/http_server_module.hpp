@@ -18,8 +18,14 @@ struct QrCodeImage {
 
 class HttpServerModule {
 public:
-    HttpServerModule(InputModule* input_module, const std::string& config_path, std::atomic<bool>& reload_flag, int port = 8080);
+    HttpServerModule(InputModule* input_module, const std::string& config_path, std::atomic<bool>& reload_flag,
+                     int port = 8080, int display_w = 1920, int display_h = 1080);
     ~HttpServerModule();
+
+    HttpServerModule(const HttpServerModule&) = delete;
+    HttpServerModule& operator=(const HttpServerModule&) = delete;
+    HttpServerModule(HttpServerModule&&) = delete;
+    HttpServerModule& operator=(HttpServerModule&&) = delete;
 
     void start();
     void stop();
@@ -42,11 +48,14 @@ private:
     InputModule* input_module_;
     std::string config_path_;
     std::atomic<bool>& reload_flag_;
-    int port_;
+    std::atomic<int> port_;
+    int display_w_ = 1920;
+    int display_h_ = 1080;
     std::string ip_address_;
     std::string web_address_;
 
-    int server_fd_ = -1;
+    std::atomic<int> server_fd_{-1};
+    std::mutex fd_mutex_;
     std::thread thread_;
     std::atomic<bool> running_{false};
 

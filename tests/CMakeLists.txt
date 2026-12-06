@@ -11,6 +11,7 @@ FetchContent_MakeAvailable(googletest)
 # Common test include directories
 set(TEST_INCLUDE_DIRS
     ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_BINARY_DIR}
 )
 
 # --- ThreadPool Tests ---
@@ -45,7 +46,6 @@ target_link_libraries(test_modules
     ${LIBJPEG_LIBRARIES}
     ${LIBPNG_LIBRARIES}
     ${GLESv2_LIBRARIES}
-    ${CURL_LIBRARIES}
     ${AVFORMAT_LIBRARIES}
     ${AVCODEC_LIBRARIES}
     ${AVUTIL_LIBRARIES}
@@ -62,6 +62,9 @@ add_executable(test_video
     ../src/core/renderer.cpp
 )
 target_include_directories(test_video PRIVATE ${TEST_INCLUDE_DIRS})
+if(PLATFORM_RPI)
+    target_compile_definitions(test_video PRIVATE PLATFORM_RPI=1)
+endif()
 target_link_libraries(test_video 
     GTest::gtest_main
     ${AVFORMAT_LIBRARIES}
@@ -69,12 +72,14 @@ target_link_libraries(test_video
     ${AVUTIL_LIBRARIES}
     ${SWSCALE_LIBRARIES}
     ${SWRESAMPLE_LIBRARIES}
-    ${VA_LIBRARIES}
-    ${VA_DRM_LIBRARIES}
     ${ALSA_LIBRARIES}
+    ${DRM_LIBRARIES}
     ${GLESv2_LIBRARIES}
     EGL
 )
+if(NOT PLATFORM_RPI)
+    target_link_libraries(test_video ${VA_LIBRARIES} ${VA_DRM_LIBRARIES})
+endif()
 
 # Copy sample videos to build directory for testing
 configure_file(sample_with_audio.mp4 sample_with_audio.mp4 COPYONLY)
@@ -91,6 +96,9 @@ add_executable(test_video_decoder
     ../src/core/renderer.cpp
 )
 target_include_directories(test_video_decoder PRIVATE ${TEST_INCLUDE_DIRS})
+if(PLATFORM_RPI)
+    target_compile_definitions(test_video_decoder PRIVATE PLATFORM_RPI=1)
+endif()
 target_link_libraries(test_video_decoder 
     GTest::gmock_main
     ${AVFORMAT_LIBRARIES}
@@ -98,11 +106,13 @@ target_link_libraries(test_video_decoder
     ${AVUTIL_LIBRARIES}
     ${SWSCALE_LIBRARIES}
     ${SWRESAMPLE_LIBRARIES}
-    ${VA_LIBRARIES}
-    ${VA_DRM_LIBRARIES}
+    ${DRM_LIBRARIES}
     ${GLESv2_LIBRARIES}
     EGL
 )
+if(NOT PLATFORM_RPI)
+    target_link_libraries(test_video_decoder ${VA_LIBRARIES} ${VA_DRM_LIBRARIES})
+endif()
 add_test(NAME VideoDecoderTests COMMAND test_video_decoder)
 
 # Integration test (on-target only, requires root + real hardware)

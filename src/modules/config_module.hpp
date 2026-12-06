@@ -1,11 +1,11 @@
 #pragma once
 
-#include <string>
-#include <vector>
-#include <optional>
-#include <expected>
 #include <cstdint>
+#include <expected>
+#include <optional>
+#include <string>
 #include <unordered_map>
+#include <vector>
 #include "modules/stock_module.hpp" // For StockConfig
 
 namespace nuc_display::modules {
@@ -19,8 +19,8 @@ enum class ConfigError {
 
 struct LocationConfig {
     std::string name;  // Display-only label (e.g. "Hasenbuck, Nürnberg")
-    float lat;
-    float lon;
+    float lat = 0.0f;
+    float lon = 0.0f;
 };
 
 struct GlobalKeysConfig {
@@ -120,15 +120,14 @@ struct AppConfig {
     NewsConfig news;
 };
 
-
 // Key name to Linux KEY_* code mapping
 uint16_t key_name_to_code(const std::string& name);
 std::string key_code_to_name(uint16_t code);
 bool is_valid_key_name(const std::string& name);
 
 struct GeocodeResult {
-    float lat;
-    float lon;
+    float lat = 0.0f;
+    float lon = 0.0f;
     std::string resolved_name;
 };
 
@@ -137,18 +136,21 @@ public:
     ConfigModule();
     ~ConfigModule();
 
+    ConfigModule(const ConfigModule&) = delete;
+    ConfigModule& operator=(const ConfigModule&) = delete;
+    ConfigModule(ConfigModule&&) = delete;
+    ConfigModule& operator=(ConfigModule&&) = delete;
+
     std::expected<AppConfig, ConfigError> load_or_create_config(const std::string& filepath);
 
     // Uses Open-Meteo Geocoding API
     std::expected<GeocodeResult, ConfigError> geocode_address(const std::string& address);
 
-private:
-    static size_t WriteCallback(void* contents, size_t size, size_t nmemb, void* userp);
-    
-    // Save to disk
+    // Save to disk atomically
     void save_config(const AppConfig& config, const std::string& filepath);
 
-    void* curl_handle_ = nullptr; // Using void* to avoid exposing curl.h to all include files
+private:
+    static size_t WriteCallback(void* contents, size_t size, size_t nmemb, void* userp);
 };
 
 } // namespace nuc_display::modules

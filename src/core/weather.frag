@@ -176,8 +176,8 @@ void main() {
         float corona_alpha = (1.0 - smoothstep(0.0, 0.35, corona_dist)) * 0.45;
         
         vec2 to_sun = uv - body_pos;
-        float angle = atan(to_sun.y, to_sun.x);
         float dist_to_sun = length(to_sun);
+        float angle = (dist_to_sun > 0.0001) ? atan(to_sun.y, to_sun.x) : 0.0;
         float ray = sin(angle * 8.0 + u_time * 0.5) * 0.5 + 0.5;
         float ray_fade = 1.0 - smoothstep(0.35, 1.2, dist_to_sun);
         float ray_alpha = ray * ray_fade * 0.25 * (1.0 - cloud_density);
@@ -205,7 +205,8 @@ void main() {
         float r = hash(star_id);
         if (r > 0.9) {
             float star_twinkle = 0.6 + 0.4 * sin(u_time * (2.5 + r * 2.0) + r * 6.28);
-            float star_d = length(star_f - (r * 0.6 - 0.3));
+            vec2 star_offset = vec2(r, fract(r * 17.3)) * 0.6 - 0.3;
+            float star_d = length(star_f - star_offset);
             float star_radius = 0.022 + r * 0.028;
             float star_a = (1.0 - smoothstep(star_radius * 0.5, star_radius * 1.5, star_d)) * star_twinkle * (1.0 - cloud_density);
             
@@ -230,7 +231,7 @@ void main() {
                 c_base = (u_is_night == 1) ? vec3(0.1, 0.12, 0.16) : vec3(0.4, 0.43, 0.48);
             }
             
-            float cloud_grad = clamp((uv.y - c_uv.y + 0.2) / 0.4, 0.0, 1.0);
+            float cloud_grad = clamp((c_uv.y + 0.25) / 0.5, 0.0, 1.0);
             vec3 c_col = mix(c_base * 0.65, c_base * 1.15, cloud_grad);
             
             c_col += vec3(0.4, 0.45, 0.6) * flash;
@@ -399,7 +400,7 @@ void main() {
         float ripple_acc = 0.0;
         vec3 ripple_col = (u_is_night == 1) ? vec3(0.25, 0.4, 0.55) : vec3(0.7, 0.8, 0.92);
         
-        float scale_x = 8.0;
+        float scale_x = 4.0;
         float id_x = floor(uv.x * scale_x);
         float f_x = fract(uv.x * scale_x) - 0.5;
         
@@ -409,15 +410,14 @@ void main() {
             float cycle_speed = 2.5 + r * 2.0;
             float t = fract(u_time * cycle_speed + r);
             
-            float splash_x = r * 0.6 - 0.3;
+            float local_splash_x = (r - 0.5) * 0.3;
             float splash_y = -0.72 - fract(r * 4.3) * 0.1;
             
-            vec2 splash_center = vec2(splash_x, splash_y);
-            vec2 diff = uv - splash_center;
-            diff.y *= 2.5;
+            float dx = (f_x - local_splash_x) / scale_x;
+            float dy = (uv.y - splash_y) * 2.5;
             
-            float dist = length(diff);
-            float radius = t * 0.14;
+            float dist = length(vec2(dx, dy));
+            float radius = t * 0.08;
             float ring_dist = abs(dist - radius);
             
             float ripple = (1.0 - smoothstep(0.005, 0.02, ring_dist)) * (1.0 - t) * 0.45;
@@ -425,7 +425,7 @@ void main() {
             float droplet = 0.0;
             if (t < 0.4) {
                 float ht = sin(t * 3.14159 / 0.4) * 0.08;
-                float drop_d = length(uv - (splash_center + vec2(0.0, ht)));
+                float drop_d = length(vec2(dx, uv.y - (splash_y + ht)));
                 droplet = (1.0 - smoothstep(0.0, 0.015, drop_d)) * (1.0 - t * 2.5) * 0.6;
             }
             
@@ -452,7 +452,7 @@ void main() {
                 c_base = (u_is_night == 1) ? vec3(0.16, 0.2, 0.26) : vec3(0.55, 0.58, 0.62);
             }
             
-            float cloud_grad = clamp((uv.y - c_uv.y + 0.18) / 0.36, 0.0, 1.0);
+            float cloud_grad = clamp((c_uv.y + 0.25) / 0.5, 0.0, 1.0);
             vec3 c_col = mix(c_base * 0.7, c_base * 1.2, cloud_grad);
             
             c_col += vec3(0.5, 0.55, 0.7) * flash;

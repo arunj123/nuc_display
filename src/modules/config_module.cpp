@@ -1,11 +1,30 @@
 #include "config_module.hpp"
+#include "utils/network_utils.hpp"
+
 #include <curl/curl.h>
-#include <nlohmann/json.hpp>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <linux/input-event-codes.h>
+#include <nlohmann/json.hpp>
 
 namespace nuc_display::modules {
+
+namespace {
+
+template <typename T>
+T safe_json_val(const nlohmann::json& j, const std::string& key, T default_val) {
+    if (j.is_object() && j.contains(key) && !j[key].is_null()) {
+        try {
+            return j[key].get<T>();
+        } catch (...) {
+            return default_val;
+        }
+    }
+    return default_val;
+}
+
+} // namespace
 
 void to_json(nlohmann::json& j, const PlaylistItemConfig& p) {
     j = nlohmann::json{
@@ -25,11 +44,11 @@ void from_json(const nlohmann::json& j, PlaylistItemConfig& p) {
         p.src_w = 1.0f;
         p.src_h = 1.0f;
     } else if (j.is_object()) {
-        p.path = j.value("path", "");
-        p.src_x = j.value("src_x", 0.0f);
-        p.src_y = j.value("src_y", 0.0f);
-        p.src_w = j.value("src_w", 1.0f);
-        p.src_h = j.value("src_h", 1.0f);
+        p.path = safe_json_val<std::string>(j, "path", "");
+        p.src_x = safe_json_val<float>(j, "src_x", 0.0f);
+        p.src_y = safe_json_val<float>(j, "src_y", 0.0f);
+        p.src_w = safe_json_val<float>(j, "src_w", 1.0f);
+        p.src_h = safe_json_val<float>(j, "src_h", 1.0f);
     }
 }
 
@@ -84,67 +103,68 @@ bool is_valid_key_name(const std::string& name) {
 
 // --- ConfigModule ---
 
-ConfigModule::ConfigModule() {
-    curl_global_init(CURL_GLOBAL_ALL);
-    curl_handle_ = curl_easy_init();
-}
+ConfigModule::ConfigModule() {}
 
-ConfigModule::~ConfigModule() {
-    if (curl_handle_) {
-        curl_easy_cleanup((CURL*)curl_handle_);
-    }
-    curl_global_cleanup();
-}
+ConfigModule::~ConfigModule() {}
 
 size_t ConfigModule::WriteCallback(void* contents, size_t size, size_t nmemb, void* userp) {
-    ((std::string*)userp)->append((char*)contents, size * nmemb);
+    static_cast<std::string*>(userp)->append(static_cast<char*>(contents), size * nmemb);
     return size * nmemb;
 }
 
 std::expected<GeocodeResult, ConfigError> ConfigModule::geocode_address(const std::string& address) {
-    CURL* curl = (CURL*)curl_handle_;
-    if (!curl) {
-        curl = curl_easy_init();
-        curl_handle_ = curl;
-    }
+    CURL* curl = curl_easy_init();
     if (!curl) return std::unexpected(ConfigError::GeocodeNetworkError);
 
-    curl_easy_reset(curl);
-    CURLcode res;
     std::string readBuffer;
-
-    char* encoded_addr = curl_easy_escape(curl, address.c_str(), address.length());
+    char* encoded_addr = curl_easy_escape(curl, address.c_str(), static_cast<int>(address.length()));
+    if (!encoded_addr) {
+        curl_easy_cleanup(curl);
+        return std::unexpected(ConfigError::GeocodeNetworkError);
+    }
     std::string url = "https://geocoding-api.open-meteo.com/v1/search?name=" + std::string(encoded_addr) + "&count=1&language=en&format=json";
     curl_free(encoded_addr);
 
+    utils::configure_curl_defaults(curl);
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "Mozilla/5.0");
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteCallback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &readBuffer);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
 
     std::cout << "Geocoding address: " << address << "...\n";
-    res = curl_easy_perform(curl);
+    CURLcode res = curl_easy_perform(curl);
+    long http_code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
+    curl_easy_cleanup(curl);
 
-    if (res != CURLE_OK) {
-        std::cerr << "Geocode CURL Error: " << curl_easy_strerror(res) << "\n";
+    if (res != CURLE_OK || http_code != 200) {
+        if (res != CURLE_OK) {
+            std::cerr << "Geocode CURL Error: " << curl_easy_strerror(res) << "\n";
+        } else {
+            std::cerr << "Geocode HTTP Error: " << http_code << "\n";
+        }
         return std::unexpected(ConfigError::GeocodeNetworkError);
     }
 
     try {
         auto json = nlohmann::json::parse(readBuffer);
         if (json.contains("results") && json["results"].is_array() && !json["results"].empty()) {
-            auto first = json["results"][0];
+            const auto& first = json["results"][0];
+            if (!first.is_object() ||
+                !first.contains("latitude") || !first["latitude"].is_number() ||
+                !first.contains("longitude") || !first["longitude"].is_number()) {
+                return std::unexpected(ConfigError::GeocodeParseError);
+            }
+
             GeocodeResult result;
-            result.lat = first["latitude"];
-            result.lon = first["longitude"];
-            
-            // Build a nice display name: "Hasenbuck, Nürnberg" if possible
-            std::string name = first.value("name", "");
-            std::string admin = "";
-            if (first.contains("admin4")) admin = first["admin4"];
-            else if (first.contains("admin3")) admin = first["admin3"];
-            else if (first.contains("admin2")) admin = first["admin2"];
+            result.lat = first["latitude"].get<float>();
+            result.lon = first["longitude"].get<float>();
+
+            std::string name = safe_json_val<std::string>(first, "name", "");
+            std::string admin;
+            if (first.contains("admin4") && first["admin4"].is_string()) admin = first["admin4"].get<std::string>();
+            else if (first.contains("admin3") && first["admin3"].is_string()) admin = first["admin3"].get<std::string>();
+            else if (first.contains("admin2") && first["admin2"].is_string()) admin = first["admin2"].get<std::string>();
 
             if (!admin.empty() && admin != name) {
                 result.resolved_name = name + ", " + admin;
@@ -166,20 +186,20 @@ std::expected<GeocodeResult, ConfigError> ConfigModule::geocode_address(const st
 
 void ConfigModule::save_config(const AppConfig& config, const std::string& filepath) {
     nlohmann::json j;
-    
+
     j["location"]["name"] = config.location.name;
     j["location"]["lat"] = config.location.lat;
     j["location"]["lon"] = config.location.lon;
 
     // Global keys
-    nlohmann::json gk;
+    nlohmann::json gk = nlohmann::json::object();
     if (config.global_keys.hide_videos) {
         gk["hide_videos"] = key_code_to_name(*config.global_keys.hide_videos);
     }
     j["global_keys"] = gk;
 
     // Stock keys
-    nlohmann::json sk;
+    nlohmann::json sk = nlohmann::json::object();
     if (config.stock_keys.next_stock) sk["next_stock"] = key_code_to_name(*config.stock_keys.next_stock);
     if (config.stock_keys.prev_stock) sk["prev_stock"] = key_code_to_name(*config.stock_keys.prev_stock);
     if (config.stock_keys.next_chart) sk["next_chart"] = key_code_to_name(*config.stock_keys.next_chart);
@@ -209,7 +229,7 @@ void ConfigModule::save_config(const AppConfig& config, const std::string& filep
         vj["h"] = v.h;
         vj["start_trigger"] = v.start_trigger_name;
 
-        nlohmann::json keys_j;
+        nlohmann::json keys_j = nlohmann::json::object();
         if (v.keys.next) keys_j["next"] = key_code_to_name(*v.keys.next);
         if (v.keys.prev) keys_j["prev"] = key_code_to_name(*v.keys.prev);
         if (v.keys.skip_forward) keys_j["skip_forward"] = key_code_to_name(*v.keys.skip_forward);
@@ -255,6 +275,8 @@ void ConfigModule::save_config(const AppConfig& config, const std::string& filep
         }
         layout_arr.push_back(lj);
     }
+    j["layout"] = layout_arr;
+
     nlohmann::json ps;
     ps["enabled"] = config.power_save.enabled;
     ps["start_time"] = config.power_save.start_time;
@@ -266,9 +288,24 @@ void ConfigModule::save_config(const AppConfig& config, const std::string& filep
     ns["sources"] = config.news.sources;
     j["news"] = ns;
 
-    std::ofstream out(filepath);
+    std::string tmp_path = filepath + ".tmp";
+    std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
     if (out.is_open()) {
         out << j.dump(4);
+        out.flush();
+        bool ok = out.good();
+        out.close();
+        if (ok) {
+            std::error_code ec;
+            std::filesystem::rename(tmp_path, filepath, ec);
+            if (ec) {
+                std::cerr << "[Config] Failed to atomically replace " << filepath << ": " << ec.message() << "\n";
+                std::filesystem::remove(tmp_path, ec);
+            }
+        } else {
+            std::error_code ec;
+            std::filesystem::remove(tmp_path, ec);
+        }
     }
 }
 
@@ -305,18 +342,15 @@ std::expected<AppConfig, ConfigError> ConfigModule::load_or_create_config(const 
         v.x = 0.70f; v.y = 0.03f; v.w = 0.25f; v.h = 0.20f;
         config.videos.push_back(v);
 
-        // Default global key: 'v' to hide/show videos
         config.global_keys.hide_videos = key_name_to_code("v");
 
-        // Default layout: weather, stocks, news, then each video on top
         config.layout = {
-            {LayoutType::Weather, -1},
-            {LayoutType::Stocks, -1},
-            {LayoutType::News, -1},
-            {LayoutType::Video, 0}
+            {LayoutType::Weather, -1, -1},
+            {LayoutType::Stocks, -1, -1},
+            {LayoutType::News, -1, -1},
+            {LayoutType::Video, 0, -1}
         };
 
-        // Default power_save: enabled, 23:00 to 07:00
         config.power_save.enabled = true;
         config.power_save.start_time = "23:00";
         config.power_save.end_time = "07:00";
@@ -333,18 +367,24 @@ std::expected<AppConfig, ConfigError> ConfigModule::load_or_create_config(const 
             nlohmann::json j;
             in >> j;
 
-            if (j.contains("location")) {
-                config.location.name = j["location"].value("name", "Hasenbuck, Nürnberg");
-                config.location.lat = j["location"].value("lat", 49.4248f);
-                config.location.lon = j["location"].value("lon", 11.0897f);
+            if (j.contains("location") && j["location"].is_object()) {
+                const auto& loc = j["location"];
+                config.location.name = safe_json_val<std::string>(loc, "name", "Hasenbuck, Nürnberg");
+                config.location.lat = safe_json_val<float>(loc, "lat", 49.4248f);
+                config.location.lon = safe_json_val<float>(loc, "lon", 11.0897f);
+            } else {
+                config.location.name = "Hasenbuck, Nürnberg";
+                config.location.lat = 49.4248f;
+                config.location.lon = 11.0897f;
             }
 
             if (j.contains("stocks") && j["stocks"].is_array()) {
                 for (const auto& item : j["stocks"]) {
+                    if (!item.is_object()) continue;
                     StockConfig s;
-                    s.symbol = item.value("symbol", "");
-                    s.name = item.value("name", "");
-                    s.currency_symbol = item.value("currency_symbol", "$");
+                    s.symbol = safe_json_val<std::string>(item, "symbol", "");
+                    s.name = safe_json_val<std::string>(item, "name", "");
+                    s.currency_symbol = safe_json_val<std::string>(item, "currency_symbol", "$");
                     if (!s.symbol.empty()) {
                         config.stocks.push_back(s);
                     }
@@ -353,22 +393,20 @@ std::expected<AppConfig, ConfigError> ConfigModule::load_or_create_config(const 
                 needs_save = true;
             }
 
-            // Parse power_save
             if (j.contains("power_save") && j["power_save"].is_object()) {
-                auto& ps = j["power_save"];
-                config.power_save.enabled = ps.value("enabled", false);
-                config.power_save.start_time = ps.value("start_time", "23:00");
-                config.power_save.end_time = ps.value("end_time", "07:00");
+                const auto& ps = j["power_save"];
+                config.power_save.enabled = safe_json_val<bool>(ps, "enabled", false);
+                config.power_save.start_time = safe_json_val<std::string>(ps, "start_time", "23:00");
+                config.power_save.end_time = safe_json_val<std::string>(ps, "end_time", "07:00");
             }
 
-            // Parse news
             if (j.contains("news") && j["news"].is_object()) {
-                auto& ns = j["news"];
-                config.news.enabled = ns.value("enabled", true);
+                const auto& ns = j["news"];
+                config.news.enabled = safe_json_val<bool>(ns, "enabled", true);
                 if (ns.contains("sources") && ns["sources"].is_array()) {
                     for (const auto& item : ns["sources"]) {
                         if (item.is_string()) {
-                            config.news.sources.push_back(item);
+                            config.news.sources.push_back(item.get<std::string>());
                         }
                     }
                 }
@@ -381,69 +419,62 @@ std::expected<AppConfig, ConfigError> ConfigModule::load_or_create_config(const 
                 needs_save = true;
             }
 
-            // Parse global_keys
-            if (j.contains("global_keys")) {
-                auto& gk = j["global_keys"];
+            if (j.contains("global_keys") && j["global_keys"].is_object()) {
+                const auto& gk = j["global_keys"];
                 if (gk.contains("hide_videos") && gk["hide_videos"].is_string()) {
-                    std::string key_name = gk["hide_videos"];
-                    uint16_t code = key_name_to_code(key_name);
-                    if (code > 0) {
-                        config.global_keys.hide_videos = code;
-                    } else {
-                        std::cerr << "[Config] Warning: Unknown key name '" << key_name << "' for hide_videos.\n";
+                    std::string key_name = gk["hide_videos"].get<std::string>();
+                    if (!key_name.empty()) {
+                        uint16_t code = key_name_to_code(key_name);
+                        if (code > 0) {
+                            config.global_keys.hide_videos = code;
+                        } else {
+                            std::cerr << "[Config] Warning: Unknown key name '" << key_name << "' for hide_videos.\n";
+                        }
                     }
                 }
             }
 
-            // Parse stock_keys
-            if (j.contains("stock_keys") && j["stock_keys"].is_object()) {
-                auto& sk = j["stock_keys"];
-                auto parse_sk = [&](const std::string& field) -> std::optional<uint16_t> {
-                    if (sk.contains(field) && sk[field].is_string()) {
-                        std::string name = sk[field];
-                        uint16_t code = key_name_to_code(name);
-                        if (code > 0) return code;
-                        std::cerr << "[Config] Warning: Unknown key name '" << name << "' for stock_keys." << field << ".\n";
-                    }
-                    return std::nullopt;
-                };
-                config.stock_keys.next_stock = parse_sk("next_stock");
-                config.stock_keys.prev_stock = parse_sk("prev_stock");
-                config.stock_keys.next_chart = parse_sk("next_chart");
-                config.stock_keys.prev_chart = parse_sk("prev_chart");
-            }
-
-            // Parse video key helper
-            auto parse_optional_key = [](const nlohmann::json& parent, const std::string& field) -> std::optional<uint16_t> {
+            auto parse_optional_key = [](const nlohmann::json& parent, const std::string& field, const std::string& ctx) -> std::optional<uint16_t> {
                 if (parent.contains(field) && parent[field].is_string()) {
-                    std::string name = parent[field];
+                    std::string name = parent[field].get<std::string>();
+                    if (name.empty()) return std::nullopt;
                     uint16_t code = key_name_to_code(name);
                     if (code > 0) return code;
-                    std::cerr << "[Config] Warning: Unknown key name '" << name << "' for " << field << ".\n";
+                    std::cerr << "[Config] Warning: Unknown key name '" << name << "' for " << ctx << ".\n";
                 }
                 return std::nullopt;
             };
-            
+
+            if (j.contains("stock_keys") && j["stock_keys"].is_object()) {
+                const auto& sk = j["stock_keys"];
+                config.stock_keys.next_stock = parse_optional_key(sk, "next_stock", "stock_keys.next_stock");
+                config.stock_keys.prev_stock = parse_optional_key(sk, "prev_stock", "stock_keys.prev_stock");
+                config.stock_keys.next_chart = parse_optional_key(sk, "next_chart", "stock_keys.next_chart");
+                config.stock_keys.prev_chart = parse_optional_key(sk, "prev_chart", "stock_keys.prev_chart");
+            }
+
             auto parse_video = [&parse_optional_key](const nlohmann::json& video_json) {
                 VideoConfig v;
-                v.enabled = video_json.value("enabled", true);
-                v.audio_enabled = video_json.value("audio_enabled", false);
-                v.audio_device = video_json.value("audio_device", "default");
-                
+                v.enabled = safe_json_val<bool>(video_json, "enabled", true);
+                v.audio_enabled = safe_json_val<bool>(video_json, "audio_enabled", false);
+                v.audio_device = safe_json_val<std::string>(video_json, "audio_device", "default");
+
                 if (video_json.contains("playlists") && video_json["playlists"].is_array()) {
                     for (const auto& item : video_json["playlists"]) {
                         PlaylistItemConfig p = item;
                         v.playlists.push_back(p);
                     }
                 }
-                
-                v.x = video_json.value("x", 0.0f);
-                v.y = video_json.value("y", 0.0f);
-                v.w = video_json.value("w", 1.0f);
-                v.h = video_json.value("h", 1.0f);
 
-                // Start trigger
-                v.start_trigger_name = video_json.value("start_trigger", "auto");
+                v.x = safe_json_val<float>(video_json, "x", 0.0f);
+                v.y = safe_json_val<float>(video_json, "y", 0.0f);
+                v.w = safe_json_val<float>(video_json, "w", 1.0f);
+                v.h = safe_json_val<float>(video_json, "h", 1.0f);
+
+                v.start_trigger_name = safe_json_val<std::string>(video_json, "start_trigger", "auto");
+                if (v.start_trigger_name.empty()) {
+                    v.start_trigger_name = "auto";
+                }
                 if (v.start_trigger_name != "auto") {
                     uint16_t code = key_name_to_code(v.start_trigger_name);
                     if (code > 0) {
@@ -455,13 +486,12 @@ std::expected<AppConfig, ConfigError> ConfigModule::load_or_create_config(const 
                     }
                 }
 
-                // Per-playlist navigation keys
                 if (video_json.contains("keys") && video_json["keys"].is_object()) {
-                    auto& keys_json = video_json["keys"];
-                    v.keys.next = parse_optional_key(keys_json, "next");
-                    v.keys.prev = parse_optional_key(keys_json, "prev");
-                    v.keys.skip_forward = parse_optional_key(keys_json, "skip_forward");
-                    v.keys.skip_backward = parse_optional_key(keys_json, "skip_backward");
+                    const auto& keys_json = video_json["keys"];
+                    v.keys.next = parse_optional_key(keys_json, "next", "keys.next");
+                    v.keys.prev = parse_optional_key(keys_json, "prev", "keys.prev");
+                    v.keys.skip_forward = parse_optional_key(keys_json, "skip_forward", "keys.skip_forward");
+                    v.keys.skip_backward = parse_optional_key(keys_json, "skip_backward", "keys.skip_backward");
                 }
 
                 return v;
@@ -469,9 +499,9 @@ std::expected<AppConfig, ConfigError> ConfigModule::load_or_create_config(const 
 
             if (j.contains("videos") && j["videos"].is_array()) {
                 for (const auto& v_json : j["videos"]) {
-                    config.videos.push_back(parse_video(v_json));
+                    if (v_json.is_object()) config.videos.push_back(parse_video(v_json));
                 }
-            } else if (j.contains("video")) {
+            } else if (j.contains("video") && j["video"].is_object()) {
                 config.videos.push_back(parse_video(j["video"]));
             } else {
                 VideoConfig v;
@@ -483,33 +513,32 @@ std::expected<AppConfig, ConfigError> ConfigModule::load_or_create_config(const 
                 needs_save = true;
             }
 
-            // Parse cameras
             if (j.contains("cameras") && j["cameras"].is_array()) {
                 for (const auto& c_json : j["cameras"]) {
+                    if (!c_json.is_object()) continue;
                     CameraConfig cam;
-                    cam.enabled = c_json.value("enabled", true);
-                    cam.device = c_json.value("device", "");
-                    cam.width = c_json.value("width", 640);
-                    cam.height = c_json.value("height", 480);
-                    cam.fps = c_json.value("fps", 30);
-                    cam.pixel_format = c_json.value("pixel_format", "MJPG");
-                    cam.x = c_json.value("x", 0.0f);
-                    cam.y = c_json.value("y", 0.0f);
-                    cam.w = c_json.value("w", 1.0f);
-                    cam.h = c_json.value("h", 1.0f);
-                    cam.src_x = c_json.value("src_x", 0.0f);
-                    cam.src_y = c_json.value("src_y", 0.0f);
-                    cam.src_w = c_json.value("src_w", 1.0f);
-                    cam.src_h = c_json.value("src_h", 1.0f);
+                    cam.enabled = safe_json_val<bool>(c_json, "enabled", true);
+                    cam.device = safe_json_val<std::string>(c_json, "device", "");
+                    cam.width = safe_json_val<int>(c_json, "width", 640);
+                    cam.height = safe_json_val<int>(c_json, "height", 480);
+                    cam.fps = safe_json_val<int>(c_json, "fps", 30);
+                    cam.pixel_format = safe_json_val<std::string>(c_json, "pixel_format", "MJPG");
+                    cam.x = safe_json_val<float>(c_json, "x", 0.0f);
+                    cam.y = safe_json_val<float>(c_json, "y", 0.0f);
+                    cam.w = safe_json_val<float>(c_json, "w", 1.0f);
+                    cam.h = safe_json_val<float>(c_json, "h", 1.0f);
+                    cam.src_x = safe_json_val<float>(c_json, "src_x", 0.0f);
+                    cam.src_y = safe_json_val<float>(c_json, "src_y", 0.0f);
+                    cam.src_w = safe_json_val<float>(c_json, "src_w", 1.0f);
+                    cam.src_h = safe_json_val<float>(c_json, "src_h", 1.0f);
                     config.cameras.push_back(cam);
                 }
             }
 
-            // Parse layout
             if (j.contains("layout") && j["layout"].is_array()) {
                 for (const auto& entry : j["layout"]) {
-                    if (!entry.contains("type") || !entry["type"].is_string()) continue;
-                    std::string type_str = entry["type"];
+                    if (!entry.is_object() || !entry.contains("type") || !entry["type"].is_string()) continue;
+                    std::string type_str = entry["type"].get<std::string>();
                     LayoutEntry le;
                     if (type_str == "weather") {
                         le.type = LayoutType::Weather;
@@ -519,10 +548,10 @@ std::expected<AppConfig, ConfigError> ConfigModule::load_or_create_config(const 
                         le.type = LayoutType::News;
                     } else if (type_str == "video") {
                         le.type = LayoutType::Video;
-                        le.video_index = entry.value("video_index", 0);
+                        le.video_index = safe_json_val<int>(entry, "video_index", 0);
                     } else if (type_str == "camera") {
                         le.type = LayoutType::Camera;
-                        le.camera_index = entry.value("camera_index", 0);
+                        le.camera_index = safe_json_val<int>(entry, "camera_index", 0);
                     } else {
                         std::cerr << "[Config] Warning: Unknown layout type '" << type_str << "'. Skipping.\n";
                         continue;
@@ -531,19 +560,17 @@ std::expected<AppConfig, ConfigError> ConfigModule::load_or_create_config(const 
                 }
             }
 
-            // Generate default layout if not specified
             if (config.layout.empty()) {
-                config.layout.push_back({LayoutType::Weather, -1});
-                config.layout.push_back({LayoutType::Stocks, -1});
-                config.layout.push_back({LayoutType::News, -1});
-                for (int i = 0; i < (int)config.videos.size(); ++i) {
+                config.layout.push_back({LayoutType::Weather, -1, -1});
+                config.layout.push_back({LayoutType::Stocks, -1, -1});
+                config.layout.push_back({LayoutType::News, -1, -1});
+                for (int i = 0; i < static_cast<int>(config.videos.size()); ++i) {
                     config.layout.push_back({LayoutType::Video, i, -1});
                 }
-                for (int i = 0; i < (int)config.cameras.size(); ++i) {
+                for (int i = 0; i < static_cast<int>(config.cameras.size()); ++i) {
                     config.layout.push_back({LayoutType::Camera, -1, i});
                 }
             }
-            
         } catch (const nlohmann::json::parse_error& e) {
             std::cerr << "Config Parse Error: " << e.what() << "\n";
             return std::unexpected(ConfigError::ParseError);

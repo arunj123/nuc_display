@@ -1,8 +1,13 @@
 #pragma once
 
 #include "modules/media_module.hpp"
-#include <string>
+#include <atomic>
+#include <chrono>
+#include <deque>
 #include <expected>
+#include <mutex>
+#include <string>
+#include <vector>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -23,8 +28,6 @@ extern "C" {
 #include <alsa/asoundlib.h>
 }
 
-#include <deque>
-#include <mutex>
 #include "modules/container_reader.hpp"
 #include "core/renderer.hpp"
 
@@ -37,6 +40,11 @@ public:
     VideoDecoder();
     ~VideoDecoder() override;
 
+    VideoDecoder(const VideoDecoder&) = delete;
+    VideoDecoder& operator=(const VideoDecoder&) = delete;
+    VideoDecoder(VideoDecoder&&) = delete;
+    VideoDecoder& operator=(VideoDecoder&&) = delete;
+
     std::expected<void, MediaError> load(const std::string& filepath) override;
     std::expected<void, MediaError> process(double time_sec) override;
 
@@ -48,8 +56,8 @@ public:
     std::expected<void, MediaError> init_v4l2(int drm_fd);
 #endif
 
-    // Optional: render the current frame to OpenGL via EGLImage zero-copy
-    bool render(core::Renderer& renderer, EGLDisplay egl_display, 
+    // Render the current frame to OpenGL via EGLImage zero-copy (or SW fallback)
+    bool render(core::Renderer& renderer, EGLDisplay egl_display,
                 float src_x, float src_y, float src_w, float src_h,
                 float x, float y, float w, float h, double time_sec);
 
@@ -62,42 +70,50 @@ public:
     bool is_loaded() const;
     void skip_forward(double seconds = 10.0);
     void skip_backward(double seconds = 10.0);
-    
+
     void set_audio_enabled(bool enabled);
     void init_audio(const std::string& device_name = "default");
     void set_paused(bool paused, double time_sec);
 
-    size_t get_current_playlist_index() const { return playlist_index_; }
+    size_t get_current_playlist_index() const { return playlist_index_.load(); }
 
 private:
-    void cleanup_codec();
-    
+    void cleanup_codec_locked();
+    void cleanup_gl();
+    bool configure_alsa_pcm_locked();
+    bool advance_playlist_with_fallback(int direction);
+
     std::vector<std::string> playlist_;
-    size_t playlist_index_ = 0;
-    
+    std::atomic<size_t> playlist_index_{0};
+
     ContainerReader container_;
-    
+
     // Video State
     int video_stream_index_ = -1;
     AVCodecContext* codec_ctx_ = nullptr;
     AVCodec* codec_ = nullptr;
     AVBufferRef* hw_device_ctx_ = nullptr;
-    
+    double stream_fps_ = 30.0;
+    std::atomic<bool> loaded_{false};
+    std::atomic<bool> advance_requested_{false};
+
     // Buffering State
     std::deque<AVPacket*> packet_queue_;
     std::deque<AVFrame*> video_frame_queue_;
     std::deque<AVFrame*> audio_frame_queue_;
 #ifdef PLATFORM_RPI
-    const size_t max_packets_ = 30;       // Reduced for 512MB RAM
-    const size_t max_video_frames_ = 3;
-    const size_t max_audio_frames_ = 8;
+    static constexpr size_t max_packets_ = 30;
+    static constexpr size_t max_video_frames_ = 3;
+    static constexpr size_t max_audio_frames_ = 8;
+    static constexpr double max_spillover_sec_ = 1.0;
 #else
-    const size_t max_packets_ = 100;
-    const size_t max_video_frames_ = 4;
-    const size_t max_audio_frames_ = 20;
+    static constexpr size_t max_packets_ = 100;
+    static constexpr size_t max_video_frames_ = 4;
+    static constexpr size_t max_audio_frames_ = 20;
+    static constexpr double max_spillover_sec_ = 2.5;
 #endif
     bool eof_reached_ = false;
-    
+
     // Audio State
     bool audio_enabled_ = false;
     int audio_stream_index_ = -1;
@@ -106,44 +122,63 @@ private:
     AVFrame* audio_frame_ = nullptr;
     SwrContext* swr_ctx_ = nullptr;
     std::vector<uint8_t> audio_spillover_;
+    size_t spillover_offset_ = 0;
+    std::vector<uint8_t> swr_out_buf_;
     bool audio_prebuffering_ = true;
-    
+
     AVFrame* hw_frame_ = nullptr;
     AVFrame* drm_frame_ = nullptr;
-    
+
+    // Hardware EGL / GL State (Main/Render thread only)
     uint32_t current_texture_id_ = 0;
     EGLImageKHR current_egl_image_ = EGL_NO_IMAGE_KHR;
     EGLDisplay egl_display_ = EGL_NO_DISPLAY;
-    
-    // Shader components for external OES
+    PFNEGLCREATEIMAGEKHRPROC eglCreateImageKHR_ = nullptr;
+    PFNEGLDESTROYIMAGEKHRPROC eglDestroyImageKHR_ = nullptr;
+    PFNGLEGLIMAGETARGETTEXTURE2DOESPROC glEGLImageTargetTexture2DOES_ = nullptr;
+
     GLuint external_program_ = 0;
-    GLuint external_pos_loc_ = 0;
-    GLuint external_tex_coord_loc_ = 0;
-    GLuint external_sampler_loc_ = 0;
-    
-#ifndef PLATFORM_RPI
-    VADisplay va_display_ = nullptr;
-#endif
+    GLint external_pos_loc_ = -1;
+    GLint external_tex_coord_loc_ = -1;
+    GLint external_sampler_loc_ = -1;
+    GLint external_matrix_loc_ = -1;
+
+    // Software Fallback GL State (Main/Render thread only)
+    SwsContext* sws_ctx_ = nullptr;
+    std::vector<uint8_t> sw_rgb_buffer_;
+    int sw_tex_w_ = 0;
+    int sw_tex_h_ = 0;
+    GLuint sw_texture_id_ = 0;
+    GLuint sw_program_ = 0;
+    GLint sw_pos_loc_ = -1;
+    GLint sw_tex_coord_loc_ = -1;
+    GLint sw_sampler_loc_ = -1;
+    GLint sw_matrix_loc_ = -1;
+
     double last_frame_time_ = -1.0;
     double video_start_time_ = -1.0;
     AVRational stream_timebase_ = {1, 1};
     int frames_rendered_ = 0;
-    
+
     uint32_t negotiated_rate_ = 48000;
-    std::mutex queue_mutex_;
+    mutable std::mutex decode_mutex_;
+    mutable std::mutex queue_mutex_;
     int get_buffer_retry_count_ = 0;
     int decoding_failure_count_ = 0;
     int packets_sent_without_frame_ = 0;
-    
-    // ALSA Resilience
+
+    // ALSA Resilience & Diagnostics
     int alsa_error_count_ = 0;
+    int decoded_audio_log_counter_ = 0;
+    int written_audio_log_counter_ = 0;
     std::chrono::steady_clock::time_point last_alsa_error_log_ = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point last_alsa_retry_ = std::chrono::steady_clock::now();
     std::string current_audio_device_;
     bool is_seeking_ = false;
     double current_pos_sec_ = 0.0;
     double seek_offset_sec_ = 0.0;
 
-    bool is_paused_ = false;
+    std::atomic<bool> is_paused_{false};
     double pause_start_time_ = -1.0;
 };
 

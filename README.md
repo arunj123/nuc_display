@@ -23,17 +23,16 @@ chmod +x scripts/install.sh
 ```
 
 **What this script does:**
-- Installs all system dependencies (FFmpeg, DRM, ALSA, FreeType, etc.).
-- Adds your user to critical hardware groups (`video`, `render`, `audio`, `plugdev`).
-- Builds the project using CMake.
+- Installs all system dependencies (FFmpeg, DRM, ALSA, FreeType, libjpeg/libpng, libcurl, etc.).
+- Adds your user to critical hardware groups (`video`, `render`, `audio`, `plugdev`, `input`).
+- Builds the project in Release mode using CMake.
 - Installs and enables the `nuc_display.service` for automatic startup on boot.
 
 ### 2. Manual Build
 If you prefer to build manually:
 ```bash
-mkdir build && cd build
-cmake ..
-make -j$(nproc)
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j$(nproc)
 sudo systemctl restart nuc_display
 ```
 
@@ -48,7 +47,7 @@ The application is configured via `config.json`. A default file is generated on 
 - `stocks`: Array of stock objects with `symbol`, `name`, and `currency_symbol`.
 
 ### Multi-Region Video Configuration
-The dashboard supports multiple, independent hardware-accelerated video streams.
+The dashboard supports multiple, independent hardware-accelerated video streams. Playlist entries support either object items with per-item source cropping (`path`, `src_x`, `src_y`, `src_w`, `src_h`) or plain string path shorthand.
 
 ```json
 {
@@ -56,14 +55,16 @@ The dashboard supports multiple, independent hardware-accelerated video streams.
         {
             "enabled": true,
             "x": 0.70, "y": 0.03, "w": 0.25, "h": 0.20,
-            "playlists": ["tests/samples/bbb_sunflower_1080p.mp4"],
+            "playlists": [
+                { "path": "assets/media/sample.mp4", "src_x": 0.0, "src_y": 0.0, "src_w": 1.0, "src_h": 1.0 }
+            ],
             "audio_enabled": true,
             "audio_device": "default"
         },
         {
             "enabled": true,
             "x": 0.03, "y": 0.80, "w": 0.30, "h": 0.15,
-            "playlists": ["tests/samples/sintel_trailer.mp4"],
+            "playlists": ["tests/sample_no_audio.mp4"],
             "audio_enabled": false
         }
     ]
@@ -73,10 +74,17 @@ The dashboard supports multiple, independent hardware-accelerated video streams.
 | Field | Description |
 | :--- | :--- |
 | `x, y, w, h` | Destination normalized coordinates (0.0 to 1.0) on the display. |
-| `src_x, src_y, src_w, src_h` | (Optional) Source cropping region within the video. |
-| `playlists` | Array of file paths to loop through. |
+| `playlists` | Array of playlist item objects (`path` + optional `src_x`, `src_y`, `src_w`, `src_h` crop region) or plain path strings. |
 | `audio_enabled` | Enable/Disable ALSA audio for this region. |
 | `audio_device` | ALSA device name (e.g., `default`, `plughw:0,3`). |
+
+---
+
+## 🔄 CI/CD Deployment
+
+GitHub Actions (`.github/workflows/build.yml`) runs two stages:
+- `build_and_test_cloud` (`ubuntu-latest`): builds Debug & Release, runs CTest unit/mock tests, and checks for memory leaks via Valgrind.
+- `hardware_regression_nuc` (`self-hosted` on `master` push or manual `workflow_dispatch`): runs unit, Valgrind, and on-target hardware integration tests, builds Release binaries (`nuc_display` and `screenshot_tool`), deploys atomically while preserving existing production `config.json`, restarts `nuc_display.service`, and verifies service health.
 
 ---
 

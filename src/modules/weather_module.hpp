@@ -1,18 +1,14 @@
 #pragma once
 
+#include <expected>
 #include <string>
 #include <vector>
-#include <expected>
-#include <nlohmann/json.hpp>
-#include <memory>
-#include <curl/curl.h>
 
 namespace nuc_display::core { class Renderer; }
 
-namespace nuc_display::modules { 
+namespace nuc_display::modules {
 
-class ImageLoader; 
-class TextRenderer; 
+class TextRenderer;
 
 enum class WeatherError {
     NetworkError,
@@ -22,13 +18,13 @@ enum class WeatherError {
 };
 
 struct WeatherData {
-    float temperature;
-    float humidity;
-    float wind_speed;
-    float visibility;
-    float feels_like;
-    float uv_index;
-    int weather_code;
+    float temperature = 0.0f;
+    float humidity = 0.0f;
+    float wind_speed = 0.0f;
+    float visibility = 0.0f;
+    float feels_like = 0.0f;
+    float uv_index = 0.0f;
+    int weather_code = 0;
     std::string description;
     std::string icon_path;
     std::string city;
@@ -41,8 +37,13 @@ public:
     WeatherModule();
     ~WeatherModule();
 
+    WeatherModule(const WeatherModule&) = delete;
+    WeatherModule& operator=(const WeatherModule&) = delete;
+    WeatherModule(WeatherModule&&) = delete;
+    WeatherModule& operator=(WeatherModule&&) = delete;
+
     std::expected<WeatherData, WeatherError> fetch_current_weather(float lat, float lon, const std::string& location_name);
-    
+
     // UI Helpers
     std::string get_weather_description(int code);
     std::string get_weather_icon_filename(int code);

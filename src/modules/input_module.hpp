@@ -1,14 +1,14 @@
 #pragma once
 
-#include <string>
-#include <vector>
-#include <thread>
 #include <atomic>
+#include <chrono>
+#include <deque>
+#include <linux/input.h>
 #include <mutex>
 #include <optional>
-#include <deque>
-#include <chrono>
-#include <linux/input.h>
+#include <string>
+#include <thread>
+#include <vector>
 
 namespace nuc_display::modules {
 
@@ -22,12 +22,16 @@ public:
     InputModule();
     ~InputModule();
 
+    InputModule(const InputModule&) = delete;
+    InputModule& operator=(const InputModule&) = delete;
+    InputModule(InputModule&&) = delete;
+    InputModule& operator=(InputModule&&) = delete;
+
     void start();
     void stop();
 
     std::optional<KeyEvent> pop_event();
     void inject_key(uint16_t code, int value = 1);
-
 
 private:
     void polling_thread();
@@ -37,7 +41,7 @@ private:
     std::vector<int> fds_;
     std::thread thread_;
     std::atomic<bool> running_{false};
-    
+
     std::mutex event_mutex_;
     std::deque<KeyEvent> event_queue_;
 

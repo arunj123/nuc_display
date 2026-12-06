@@ -1,9 +1,9 @@
 #pragma once
 
 #include <GLES2/gl2.h>
-#include <vector>
-#include <cstdint>
 #include <cstddef>
+#include <cstdint>
+#include <vector>
 
 namespace nuc_display::modules {
 struct GlyphData {
@@ -24,14 +24,19 @@ public:
     Renderer();
     ~Renderer();
 
+    Renderer(const Renderer&) = delete;
+    Renderer& operator=(const Renderer&) = delete;
+    Renderer(Renderer&&) = delete;
+    Renderer& operator=(Renderer&&) = delete;
+
     void init(int width, int height);
     void clear(float r, float g, float b, float a);
-    
+
     int width() const { return width_; }
     int height() const { return height_; }
     GLuint vbo() const { return vbo_; }
+    const float* matrix() const { return matrix_; }
 
-    
     // Orientation correction
     void set_rotation(int degrees); // 0, 90, 180, 270
     void set_flip(bool horizontal, bool vertical);
@@ -39,7 +44,7 @@ public:
     // Texture Helpers
     uint32_t create_texture(const uint8_t* data, int width, int height, int channels);
     void delete_texture(uint32_t texture_id);
-    
+
     // Draw calls (using normalized coords 0.0 to 1.0)
     void draw_quad(uint32_t texture_id, float x, float y, float w, float h, float r = 1.0f, float g = 1.0f, float b = 1.0f, float a = 1.0f);
     void draw_text(const std::vector<modules::GlyphData>& glyphs, float start_x, float start_y, float scale, float r = 1.0f, float g = 1.0f, float b = 1.0f, float a = 1.0f);
@@ -59,7 +64,7 @@ private:
     GLuint matrix_loc_;
     GLuint color_loc_;
     GLuint type_loc_;
-    
+
     // Weather Shader
     GLuint weather_program_;
     GLuint weather_pos_loc_;

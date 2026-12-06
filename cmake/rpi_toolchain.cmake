@@ -1,8 +1,20 @@
 set(CMAKE_SYSTEM_NAME Linux)
 set(CMAKE_SYSTEM_PROCESSOR aarch64)
 
-# Buildroot toolchain paths
-set(BR2_HOST "/home/arun/projects/pico_display/output/host")
+# Buildroot toolchain paths (overridable via -DBR2_HOST=... or ENV{BR2_HOST})
+if(NOT DEFINED BR2_HOST OR "${BR2_HOST}" STREQUAL "")
+    if(DEFINED ENV{BR2_HOST} AND NOT "$ENV{BR2_HOST}" STREQUAL "")
+        set(BR2_HOST "$ENV{BR2_HOST}")
+    else()
+        set(BR2_HOST "/home/arun/projects/pico_display/output/host")
+    endif()
+endif()
+set(BR2_HOST "${BR2_HOST}" CACHE PATH "Path to Buildroot host toolchain directory")
+
+if(NOT EXISTS "${BR2_HOST}")
+    message(FATAL_ERROR "BR2_HOST directory does not exist: '${BR2_HOST}'. Pass -DBR2_HOST=/path/to/output/host or set BR2_HOST env var.")
+endif()
+
 set(BR2_SYSROOT "${BR2_HOST}/aarch64-buildroot-linux-gnu/sysroot")
 
 set(CMAKE_C_COMPILER "${BR2_HOST}/bin/aarch64-linux-gcc")
