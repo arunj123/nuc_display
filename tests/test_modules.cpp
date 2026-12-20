@@ -1149,6 +1149,209 @@ TEST(ImageLoaderTest, CorruptJpegReturnsDecodeErrorSafely) {
     std::remove(bad_jpg.c_str());
 }
 
+TEST_F(ConfigModuleTest, ExtendedRemoteKeysAndShortcutsRoundTrip) {
+    const std::vector<std::string> remote_keys = {
+        // Camera & Media (Consumer Control)
+        "volume_up", "volume_down", "mute", "play_pause",
+        "next_track", "prev_track", "browser_back", "browser_forward",
+        // Scrolling & Mouse (Wheel & Clicks)
+        "scroll_up", "scroll_down", "scroll_up_fast", "scroll_down_fast",
+        "scroll_left", "scroll_right", "mouse_left", "mouse_right", "mouse_middle",
+        // Navigation & Presentation Keys
+        "space", "enter", "esc", "tab", "backspace",
+        "up", "down", "left", "right", "pageup", "pagedown",
+        "home", "end", "f5", "f", "print_screen",
+        // Keyboard Shortcuts (Ctrl / Alt / Win)
+        "ctrl+c", "ctrl+v", "ctrl+x", "ctrl+z", "ctrl+y",
+        "ctrl+a", "ctrl+s", "ctrl+f", "ctrl+equal", "ctrl+minus", "ctrl+0",
+        "ctrl+t", "ctrl+w", "ctrl+shift+t", "ctrl+tab", "ctrl+shift+tab",
+        "alt+tab", "win+d", "win+l", "win+shift+s"
+    };
+
+    std::set<uint16_t> seen_codes;
+    for (const auto& k : remote_keys) {
+        EXPECT_TRUE(is_valid_key_name(k)) << "Key should be valid: " << k;
+        uint16_t code = key_name_to_code(k);
+        EXPECT_GT(code, 0u) << "Key should resolve to non-zero code: " << k;
+        EXPECT_TRUE(seen_codes.insert(code).second) << "Duplicate code for canonical key: " << k;
+        EXPECT_EQ(key_code_to_name(code), k) << "Canonical round-trip mismatch for: " << k;
+    }
+
+    // Verify ergonomic aliases & case-insensitivity
+    EXPECT_EQ(key_name_to_code("Ctrl + C"), key_name_to_code("ctrl+c"));
+    EXPECT_EQ(key_name_to_code("ctrl++"), key_name_to_code("ctrl+equal"));
+    EXPECT_EQ(key_name_to_code("ctrl+plus"), key_name_to_code("ctrl+equal"));
+    EXPECT_EQ(key_name_to_code("ctrl+-"), key_name_to_code("ctrl+minus"));
+    EXPECT_EQ(key_name_to_code("meta+d"), key_name_to_code("win+d"));
+    EXPECT_EQ(key_name_to_code("super+shift+s"), key_name_to_code("win+shift+s"));
+    EXPECT_EQ(key_name_to_code("playpause"), key_name_to_code("play_pause"));
+    EXPECT_EQ(key_name_to_code("printscreen"), key_name_to_code("print_screen"));
+
+    // Verify save_config -> load_or_create_config round-trip for media & stock bindings
+    AppConfig cfg;
+    cfg.location = {"Munich", 48.137f, 11.576f};
+    cfg.stocks.push_back({"AAPL", "Apple", "$"});
+    cfg.global_keys.hide_videos = key_name_to_code("win+d");
+    cfg.stock_keys.next_stock = key_name_to_code("scroll_down");
+    cfg.stock_keys.prev_stock = key_name_to_code("scroll_up");
+    cfg.stock_keys.next_chart = key_name_to_code("ctrl+tab");
+    cfg.stock_keys.prev_chart = key_name_to_code("ctrl+shift+tab");
+
+    VideoConfig v;
+    v.enabled = true;
+    v.playlists = {PlaylistItemConfig("tests/sample_no_audio.mp4")};
+    v.start_trigger_name = "play_pause";
+    v.start_trigger_key = key_name_to_code("play_pause");
+    v.keys.next = key_name_to_code("next_track");
+    v.keys.prev = key_name_to_code("prev_track");
+    v.keys.skip_forward = key_name_to_code("browser_forward");
+    v.keys.skip_backward = key_name_to_code("browser_back");
+    cfg.videos.push_back(v);
+
+    EXPECT_TRUE(ConfigValidator::validate(cfg).empty());
+
+    ConfigModule mod;
+    mod.save_config(cfg, test_file_);
+    auto loaded = mod.load_or_create_config(test_file_);
+    ASSERT_TRUE(loaded.has_value());
+    EXPECT_EQ(loaded->global_keys.hide_videos, key_name_to_code("win+d"));
+    EXPECT_EQ(loaded->stock_keys.next_stock, key_name_to_code("scroll_down"));
+    EXPECT_EQ(loaded->stock_keys.prev_stock, key_name_to_code("scroll_up"));
+    EXPECT_EQ(loaded->stock_keys.next_chart, key_name_to_code("ctrl+tab"));
+    EXPECT_EQ(loaded->stock_keys.prev_chart, key_name_to_code("ctrl+shift+tab"));
+    ASSERT_EQ(loaded->videos.size(), 1u);
+    EXPECT_EQ(loaded->videos[0].start_trigger_name, "play_pause");
+    EXPECT_EQ(loaded->videos[0].start_trigger_key, key_name_to_code("play_pause"));
+    EXPECT_EQ(loaded->videos[0].keys.next, key_name_to_code("next_track"));
+    EXPECT_EQ(loaded->videos[0].keys.prev, key_name_to_code("prev_track"));
+    EXPECT_EQ(loaded->videos[0].keys.skip_forward, key_name_to_code("browser_forward"));
+    EXPECT_EQ(loaded->videos[0].keys.skip_backward, key_name_to_code("browser_back"));
+
+    // Duplicate detection on extended keys
+    loaded->videos[0].keys.next = key_name_to_code("scroll_down");
+    auto errs = ConfigValidator::validate(*loaded);
+    ASSERT_FALSE(errs.empty());
+    EXPECT_THAT(errs[0], ::testing::HasSubstr("scroll_down"));
+}
+
+TEST(InputModuleTest, ConsumerMouseScrollAndShortcutEventDecoding) {
+    InputModule input;
+
+    auto make_ev = [](uint16_t type, uint16_t code, int32_t value) {
+        struct input_event ev{};
+        ev.type = type;
+        ev.code = code;
+        ev.value = value;
+        return ev;
+    };
+
+    // 1. Consumer Control & Mouse Clicks
+    input.process_raw_event(10, make_ev(EV_KEY, KEY_PLAYPAUSE, 1));
+    input.process_raw_event(10, make_ev(EV_KEY, KEY_PLAYPAUSE, 0));
+    input.process_raw_event(11, make_ev(EV_KEY, BTN_LEFT, 1));
+    input.process_raw_event(11, make_ev(EV_KEY, KEY_PRINT, 1)); // AC Print normalizes to print_screen
+
+    auto e1 = input.pop_event();
+    ASSERT_TRUE(e1.has_value());
+    EXPECT_EQ(e1->code, key_name_to_code("play_pause"));
+    EXPECT_EQ(e1->value, 1);
+
+    auto e2 = input.pop_event();
+    ASSERT_TRUE(e2.has_value());
+    EXPECT_EQ(e2->code, key_name_to_code("play_pause"));
+    EXPECT_EQ(e2->value, 0);
+
+    auto e3 = input.pop_event();
+    ASSERT_TRUE(e3.has_value());
+    EXPECT_EQ(e3->code, key_name_to_code("mouse_left"));
+    EXPECT_EQ(e3->value, 1);
+
+    auto e4 = input.pop_event();
+    ASSERT_TRUE(e4.has_value());
+    EXPECT_EQ(e4->code, key_name_to_code("print_screen"));
+    EXPECT_EQ(e4->value, 1);
+
+    // 2. Scroll wheel (standard, fast, horizontal) + ignore pointer motion & hi-res duplicates
+    input.process_raw_event(11, make_ev(EV_REL, REL_X, 15));
+    input.process_raw_event(11, make_ev(EV_REL, REL_Y, -8));
+    input.process_raw_event(11, make_ev(EV_REL, REL_WHEEL, 1));
+    input.process_raw_event(11, make_ev(EV_REL, REL_WHEEL_HI_RES, 120));
+    input.process_raw_event(11, make_ev(EV_REL, REL_WHEEL, -1));
+    input.process_raw_event(11, make_ev(EV_REL, REL_WHEEL, 3));
+    input.process_raw_event(11, make_ev(EV_REL, REL_WHEEL, -3));
+    input.process_raw_event(11, make_ev(EV_REL, REL_HWHEEL, -1));
+    input.process_raw_event(11, make_ev(EV_REL, REL_HWHEEL_HI_RES, -120));
+    input.process_raw_event(11, make_ev(EV_REL, REL_HWHEEL, 1));
+
+    const std::vector<std::string> expected_scrolls = {
+        "scroll_up", "scroll_down", "scroll_up_fast", "scroll_down_fast", "scroll_left", "scroll_right"
+    };
+    for (const auto& name : expected_scrolls) {
+        auto sev = input.pop_event();
+        ASSERT_TRUE(sev.has_value()) << "Missing scroll event: " << name;
+        EXPECT_EQ(sev->code, key_name_to_code(name));
+        EXPECT_EQ(sev->value, 1);
+    }
+    EXPECT_FALSE(input.pop_event().has_value());
+
+    // 3. Keyboard Shortcuts & per-device modifier isolation
+    // Device 20 holds Left Ctrl -> presses V (ctrl+v), while Device 21 presses plain V (v)
+    input.process_raw_event(20, make_ev(EV_KEY, KEY_LEFTCTRL, 1));
+    input.process_raw_event(21, make_ev(EV_KEY, KEY_V, 1));
+    input.process_raw_event(20, make_ev(EV_KEY, KEY_V, 1));
+    input.process_raw_event(20, make_ev(EV_KEY, KEY_KPPLUS, 1)); // Ctrl + Numpad+ -> ctrl+equal
+    input.process_raw_event(20, make_ev(EV_KEY, KEY_LEFTSHIFT, 1));
+    input.process_raw_event(20, make_ev(EV_KEY, KEY_TAB, 1));    // Ctrl + Shift + Tab
+    input.process_raw_event(20, make_ev(EV_KEY, KEY_LEFTCTRL, 0));
+    input.process_raw_event(20, make_ev(EV_KEY, KEY_LEFTMETA, 1));
+    input.process_raw_event(20, make_ev(EV_KEY, KEY_S, 1));      // Win + Shift + S
+
+    // Disconnect Device 20 while Win+Shift still held -> state cleared cleanly
+    input.clear_device_state(20);
+    input.process_raw_event(20, make_ev(EV_KEY, KEY_S, 1));      // Plain 's' after reconnect
+
+    const std::vector<std::string> expected_shortcuts = {
+        "v", "ctrl+v", "ctrl+equal", "ctrl+shift+tab", "win+shift+s", "s"
+    };
+    for (const auto& name : expected_shortcuts) {
+        auto kev = input.pop_event();
+        ASSERT_TRUE(kev.has_value()) << "Missing key event: " << name;
+        EXPECT_EQ(kev->code, key_name_to_code(name)) << "Expected " << name;
+        EXPECT_EQ(kev->value, 1);
+    }
+    EXPECT_FALSE(input.pop_event().has_value());
+}
+
+TEST(HttpServerModuleTest, ControlEndpointSupportsExtendedKeysAndWebOptgroups) {
+    InputModule input;
+    std::atomic<bool> reload_flag{false};
+
+    const int port = 19993;
+    HttpServerModule server(&input, "config.json", reload_flag, port);
+    server.start();
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+
+    long code = 0;
+    std::string html = socket_http_request("GET", port, "/", "", {}, &code);
+    EXPECT_EQ(code, 200);
+    EXPECT_THAT(html, ::testing::HasSubstr("Camera & Media (Consumer Control)"));
+    EXPECT_THAT(html, ::testing::HasSubstr("Scrolling & Mouse (Wheel & Clicks)"));
+    EXPECT_THAT(html, ::testing::HasSubstr("Navigation & Presentation Keys"));
+    EXPECT_THAT(html, ::testing::HasSubstr("Keyboard Shortcuts (Ctrl / Alt / Win)"));
+
+    for (const char* key : {"play_pause", "scroll_up_fast", "mouse_middle", "ctrl+shift+tab", "win+shift+s"}) {
+        nlohmann::json body = {{"key", key}};
+        std::string res = socket_http_request("POST", port, "/api/control", body.dump(), {"Content-Type: application/json"}, &code);
+        EXPECT_EQ(code, 200) << "Failed /api/control for key: " << key;
+        auto ev = input.pop_event();
+        ASSERT_TRUE(ev.has_value());
+        EXPECT_EQ(ev->code, key_name_to_code(key));
+        EXPECT_EQ(ev->value, 1);
+    }
+
+    server.stop();
+}
+
 int main(int argc, char **argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

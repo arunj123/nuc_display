@@ -54,51 +54,162 @@ void from_json(const nlohmann::json& j, PlaylistItemConfig& p) {
 
 // --- Key Name <-> Code Mapping ---
 
-static const std::unordered_map<std::string, uint16_t>& get_key_map() {
-    static const std::unordered_map<std::string, uint16_t> map = {
-        // Letters
-        {"a", KEY_A}, {"b", KEY_B}, {"c", KEY_C}, {"d", KEY_D}, {"e", KEY_E},
-        {"f", KEY_F}, {"g", KEY_G}, {"h", KEY_H}, {"i", KEY_I}, {"j", KEY_J},
-        {"k", KEY_K}, {"l", KEY_L}, {"m", KEY_M}, {"n", KEY_N}, {"o", KEY_O},
-        {"p", KEY_P}, {"q", KEY_Q}, {"r", KEY_R}, {"s", KEY_S}, {"t", KEY_T},
-        {"u", KEY_U}, {"v", KEY_V}, {"w", KEY_W}, {"x", KEY_X}, {"y", KEY_Y},
-        {"z", KEY_Z},
-        // Numbers
-        {"0", KEY_0}, {"1", KEY_1}, {"2", KEY_2}, {"3", KEY_3}, {"4", KEY_4},
-        {"5", KEY_5}, {"6", KEY_6}, {"7", KEY_7}, {"8", KEY_8}, {"9", KEY_9},
-        // Navigation
-        {"up", KEY_UP}, {"down", KEY_DOWN}, {"left", KEY_LEFT}, {"right", KEY_RIGHT},
-        {"space", KEY_SPACE}, {"enter", KEY_ENTER}, {"tab", KEY_TAB},
-        {"esc", KEY_ESC}, {"backspace", KEY_BACKSPACE},
-        {"home", KEY_HOME}, {"end", KEY_END},
-        {"pageup", KEY_PAGEUP}, {"pagedown", KEY_PAGEDOWN},
-        // Function keys
-        {"f1", KEY_F1}, {"f2", KEY_F2}, {"f3", KEY_F3}, {"f4", KEY_F4},
-        {"f5", KEY_F5}, {"f6", KEY_F6}, {"f7", KEY_F7}, {"f8", KEY_F8},
-        {"f9", KEY_F9}, {"f10", KEY_F10}, {"f11", KEY_F11}, {"f12", KEY_F12},
-        // Punctuation
-        {"minus", KEY_MINUS}, {"equal", KEY_EQUAL},
-        {"comma", KEY_COMMA}, {"dot", KEY_DOT}, {"slash", KEY_SLASH},
-    };
+namespace {
+
+struct CanonicalKeyEntry {
+    const char* name;
+    uint16_t code;
+};
+
+constexpr CanonicalKeyEntry kCanonicalKeys[] = {
+    // Letters
+    {"a", KEY_A}, {"b", KEY_B}, {"c", KEY_C}, {"d", KEY_D}, {"e", KEY_E},
+    {"f", KEY_F}, {"g", KEY_G}, {"h", KEY_H}, {"i", KEY_I}, {"j", KEY_J},
+    {"k", KEY_K}, {"l", KEY_L}, {"m", KEY_M}, {"n", KEY_N}, {"o", KEY_O},
+    {"p", KEY_P}, {"q", KEY_Q}, {"r", KEY_R}, {"s", KEY_S}, {"t", KEY_T},
+    {"u", KEY_U}, {"v", KEY_V}, {"w", KEY_W}, {"x", KEY_X}, {"y", KEY_Y},
+    {"z", KEY_Z},
+    // Numbers
+    {"0", KEY_0}, {"1", KEY_1}, {"2", KEY_2}, {"3", KEY_3}, {"4", KEY_4},
+    {"5", KEY_5}, {"6", KEY_6}, {"7", KEY_7}, {"8", KEY_8}, {"9", KEY_9},
+    // Navigation & Presentation
+    {"up", KEY_UP}, {"down", KEY_DOWN}, {"left", KEY_LEFT}, {"right", KEY_RIGHT},
+    {"space", KEY_SPACE}, {"enter", KEY_ENTER}, {"tab", KEY_TAB},
+    {"esc", KEY_ESC}, {"backspace", KEY_BACKSPACE},
+    {"home", KEY_HOME}, {"end", KEY_END},
+    {"pageup", KEY_PAGEUP}, {"pagedown", KEY_PAGEDOWN},
+    {"print_screen", KEY_SYSRQ},
+    // Function keys
+    {"f1", KEY_F1}, {"f2", KEY_F2}, {"f3", KEY_F3}, {"f4", KEY_F4},
+    {"f5", KEY_F5}, {"f6", KEY_F6}, {"f7", KEY_F7}, {"f8", KEY_F8},
+    {"f9", KEY_F9}, {"f10", KEY_F10}, {"f11", KEY_F11}, {"f12", KEY_F12},
+    // Punctuation
+    {"minus", KEY_MINUS}, {"equal", KEY_EQUAL},
+    {"comma", KEY_COMMA}, {"dot", KEY_DOT}, {"slash", KEY_SLASH},
+    // Camera & Media (Consumer Control)
+    {"volume_up", KEY_VOLUMEUP},
+    {"volume_down", KEY_VOLUMEDOWN},
+    {"mute", KEY_MUTE},
+    {"play_pause", KEY_PLAYPAUSE},
+    {"next_track", KEY_NEXTSONG},
+    {"prev_track", KEY_PREVIOUSSONG},
+    {"browser_back", KEY_BACK},
+    {"browser_forward", KEY_FORWARD},
+    // Scrolling & Mouse (Wheel & Clicks)
+    {"scroll_up", KEY_VIRTUAL_SCROLL_UP},
+    {"scroll_down", KEY_VIRTUAL_SCROLL_DOWN},
+    {"scroll_up_fast", KEY_VIRTUAL_SCROLL_UP_FAST},
+    {"scroll_down_fast", KEY_VIRTUAL_SCROLL_DOWN_FAST},
+    {"scroll_left", KEY_VIRTUAL_SCROLL_LEFT},
+    {"scroll_right", KEY_VIRTUAL_SCROLL_RIGHT},
+    {"mouse_left", BTN_LEFT},
+    {"mouse_right", BTN_RIGHT},
+    {"mouse_middle", BTN_MIDDLE},
+    // Keyboard Shortcuts (Ctrl / Alt / Win)
+    {"ctrl+c", static_cast<uint16_t>(KEY_MOD_CTRL | KEY_C)},
+    {"ctrl+v", static_cast<uint16_t>(KEY_MOD_CTRL | KEY_V)},
+    {"ctrl+x", static_cast<uint16_t>(KEY_MOD_CTRL | KEY_X)},
+    {"ctrl+z", static_cast<uint16_t>(KEY_MOD_CTRL | KEY_Z)},
+    {"ctrl+y", static_cast<uint16_t>(KEY_MOD_CTRL | KEY_Y)},
+    {"ctrl+a", static_cast<uint16_t>(KEY_MOD_CTRL | KEY_A)},
+    {"ctrl+s", static_cast<uint16_t>(KEY_MOD_CTRL | KEY_S)},
+    {"ctrl+f", static_cast<uint16_t>(KEY_MOD_CTRL | KEY_F)},
+    {"ctrl+equal", static_cast<uint16_t>(KEY_MOD_CTRL | KEY_EQUAL)},
+    {"ctrl+minus", static_cast<uint16_t>(KEY_MOD_CTRL | KEY_MINUS)},
+    {"ctrl+0", static_cast<uint16_t>(KEY_MOD_CTRL | KEY_0)},
+    {"ctrl+t", static_cast<uint16_t>(KEY_MOD_CTRL | KEY_T)},
+    {"ctrl+w", static_cast<uint16_t>(KEY_MOD_CTRL | KEY_W)},
+    {"ctrl+shift+t", static_cast<uint16_t>(KEY_MOD_CTRL | KEY_MOD_SHIFT | KEY_T)},
+    {"ctrl+tab", static_cast<uint16_t>(KEY_MOD_CTRL | KEY_TAB)},
+    {"ctrl+shift+tab", static_cast<uint16_t>(KEY_MOD_CTRL | KEY_MOD_SHIFT | KEY_TAB)},
+    {"alt+tab", static_cast<uint16_t>(KEY_MOD_ALT | KEY_TAB)},
+    {"win+d", static_cast<uint16_t>(KEY_MOD_META | KEY_D)},
+    {"win+l", static_cast<uint16_t>(KEY_MOD_META | KEY_L)},
+    {"win+shift+s", static_cast<uint16_t>(KEY_MOD_META | KEY_MOD_SHIFT | KEY_S)},
+};
+
+std::string normalize_key_token(const std::string& raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (unsigned char ch : raw) {
+        if (ch == ' ' || ch == '\t') continue;
+        if (ch >= 'A' && ch <= 'Z') {
+            out.push_back(static_cast<char>(ch - 'A' + 'a'));
+        } else {
+            out.push_back(static_cast<char>(ch));
+        }
+    }
+    return out;
+}
+
+const std::unordered_map<std::string, uint16_t>& get_key_name_lookup() {
+    static const std::unordered_map<std::string, uint16_t> map = []() {
+        std::unordered_map<std::string, uint16_t> m;
+        for (const auto& entry : kCanonicalKeys) {
+            m.emplace(entry.name, entry.code);
+        }
+        // Ergonomic aliases for hand-edited config.json / API clients
+        m.emplace("escape", KEY_ESC);
+        m.emplace("spacebar", KEY_SPACE);
+        m.emplace("page_up", KEY_PAGEUP);
+        m.emplace("page_down", KEY_PAGEDOWN);
+        m.emplace("printscreen", KEY_SYSRQ);
+        m.emplace("sysrq", KEY_SYSRQ);
+        m.emplace("volumeup", KEY_VOLUMEUP);
+        m.emplace("volumedown", KEY_VOLUMEDOWN);
+        m.emplace("playpause", KEY_PLAYPAUSE);
+        m.emplace("nextsong", KEY_NEXTSONG);
+        m.emplace("previoussong", KEY_PREVIOUSSONG);
+        m.emplace("prevsong", KEY_PREVIOUSSONG);
+        m.emplace("previous_track", KEY_PREVIOUSSONG);
+        m.emplace("back", KEY_BACK);
+        m.emplace("forward", KEY_FORWARD);
+        m.emplace("mouse_left_click", BTN_LEFT);
+        m.emplace("mouse_right_click", BTN_RIGHT);
+        m.emplace("mouse_middle_click", BTN_MIDDLE);
+        m.emplace("ctrl+plus", static_cast<uint16_t>(KEY_MOD_CTRL | KEY_EQUAL));
+        m.emplace("ctrl++", static_cast<uint16_t>(KEY_MOD_CTRL | KEY_EQUAL));
+        m.emplace("ctrl+-", static_cast<uint16_t>(KEY_MOD_CTRL | KEY_MINUS));
+        m.emplace("meta+d", static_cast<uint16_t>(KEY_MOD_META | KEY_D));
+        m.emplace("super+d", static_cast<uint16_t>(KEY_MOD_META | KEY_D));
+        m.emplace("meta+l", static_cast<uint16_t>(KEY_MOD_META | KEY_L));
+        m.emplace("super+l", static_cast<uint16_t>(KEY_MOD_META | KEY_L));
+        m.emplace("meta+shift+s", static_cast<uint16_t>(KEY_MOD_META | KEY_MOD_SHIFT | KEY_S));
+        m.emplace("super+shift+s", static_cast<uint16_t>(KEY_MOD_META | KEY_MOD_SHIFT | KEY_S));
+        return m;
+    }();
     return map;
 }
 
+const std::unordered_map<uint16_t, std::string>& get_code_to_name_lookup() {
+    static const std::unordered_map<uint16_t, std::string> rev = []() {
+        std::unordered_map<uint16_t, std::string> r;
+        for (const auto& entry : kCanonicalKeys) {
+            r.emplace(entry.code, entry.name);
+        }
+        return r;
+    }();
+    return rev;
+}
+
+} // namespace
+
 uint16_t key_name_to_code(const std::string& name) {
-    const auto& map = get_key_map();
-    auto it = map.find(name);
+    if (name.empty()) return 0;
+    const auto& map = get_key_name_lookup();
+    auto it = map.find(normalize_key_token(name));
     return (it != map.end()) ? it->second : 0;
 }
 
 std::string key_code_to_name(uint16_t code) {
-    const auto& map = get_key_map();
-    for (const auto& [name, c] : map) {
-        if (c == code) return name;
-    }
-    return "unknown";
+    const auto& rev = get_code_to_name_lookup();
+    auto it = rev.find(code);
+    return (it != rev.end()) ? it->second : "unknown";
 }
 
 bool is_valid_key_name(const std::string& name) {
-    return get_key_map().count(name) > 0;
+    if (name.empty()) return false;
+    return get_key_name_lookup().count(normalize_key_token(name)) > 0;
 }
 
 // --- ConfigModule ---
@@ -472,13 +583,14 @@ std::expected<AppConfig, ConfigError> ConfigModule::load_or_create_config(const 
                 v.h = safe_json_val<float>(video_json, "h", 1.0f);
 
                 v.start_trigger_name = safe_json_val<std::string>(video_json, "start_trigger", "auto");
-                if (v.start_trigger_name.empty()) {
+                if (v.start_trigger_name.empty() || normalize_key_token(v.start_trigger_name) == "auto") {
                     v.start_trigger_name = "auto";
                 }
                 if (v.start_trigger_name != "auto") {
                     uint16_t code = key_name_to_code(v.start_trigger_name);
                     if (code > 0) {
                         v.start_trigger_key = code;
+                        v.start_trigger_name = key_code_to_name(code);
                     } else {
                         std::cerr << "[Config] Warning: Unknown start_trigger key '" << v.start_trigger_name << "'. Defaulting to auto.\n";
                         v.start_trigger_name = "auto";

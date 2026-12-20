@@ -505,6 +505,11 @@
             box-shadow: 0 0 12px rgba(0, 242, 254, 0.15);
         }
 
+        select option, select optgroup {
+            background-color: #16122a;
+            color: var(--text-primary);
+        }
+
         /* Sliders */
         .slider-control-group {
             background: rgba(255, 255, 255, 0.01);
@@ -1912,26 +1917,167 @@
             }
         }
 
-        // Key Name List mapped dynamically
-        const VALID_KEYS = [
-            "", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z",
-            "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
-            "up", "down", "left", "right", "space", "enter", "tab", "esc", "backspace", "home", "end", "pageup", "pagedown",
-            "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12",
-            "minus", "equal", "comma", "dot", "slash"
+        // Categorized key definitions synchronized with backend ConfigModule & InputModule
+        const KEY_OPTION_GROUPS = [
+            {
+                label: "Camera & Media (Consumer Control)",
+                options: [
+                    { value: "volume_up", label: "Volume Up (Camera Shutter)" },
+                    { value: "volume_down", label: "Volume Down" },
+                    { value: "mute", label: "Mute" },
+                    { value: "play_pause", label: "Play / Pause" },
+                    { value: "next_track", label: "Next Track" },
+                    { value: "prev_track", label: "Previous Track" },
+                    { value: "browser_back", label: "Browser / App Back" },
+                    { value: "browser_forward", label: "Browser / App Forward" }
+                ]
+            },
+            {
+                label: "Scrolling & Mouse (Wheel & Clicks)",
+                options: [
+                    { value: "scroll_up", label: "Vertical Scroll Up" },
+                    { value: "scroll_down", label: "Vertical Scroll Down" },
+                    { value: "scroll_up_fast", label: "Vertical Scroll Up (Fast)" },
+                    { value: "scroll_down_fast", label: "Vertical Scroll Down (Fast)" },
+                    { value: "scroll_left", label: "Horizontal Scroll Left" },
+                    { value: "scroll_right", label: "Horizontal Scroll Right" },
+                    { value: "mouse_left", label: "Mouse Left Click" },
+                    { value: "mouse_right", label: "Mouse Right Click" },
+                    { value: "mouse_middle", label: "Mouse Middle Click" }
+                ]
+            },
+            {
+                label: "Navigation & Presentation Keys",
+                options: [
+                    { value: "space", label: "Spacebar" },
+                    { value: "enter", label: "Enter" },
+                    { value: "esc", label: "Escape" },
+                    { value: "tab", label: "Tab" },
+                    { value: "backspace", label: "Backspace" },
+                    { value: "up", label: "Up Arrow" },
+                    { value: "down", label: "Down Arrow" },
+                    { value: "left", label: "Left Arrow" },
+                    { value: "right", label: "Right Arrow" },
+                    { value: "pageup", label: "Page Up" },
+                    { value: "pagedown", label: "Page Down" },
+                    { value: "home", label: "Home" },
+                    { value: "end", label: "End" },
+                    { value: "f5", label: "F5 (Start Slideshow / Refresh)" },
+                    { value: "f", label: "F Key (Video Fullscreen)" },
+                    { value: "print_screen", label: "Print Screen" }
+                ]
+            },
+            {
+                label: "Keyboard Shortcuts (Ctrl / Alt / Win)",
+                options: [
+                    { value: "ctrl+c", label: "Copy (Ctrl + C)" },
+                    { value: "ctrl+v", label: "Paste (Ctrl + V)" },
+                    { value: "ctrl+x", label: "Cut (Ctrl + X)" },
+                    { value: "ctrl+z", label: "Undo (Ctrl + Z)" },
+                    { value: "ctrl+y", label: "Redo (Ctrl + Y)" },
+                    { value: "ctrl+a", label: "Select All (Ctrl + A)" },
+                    { value: "ctrl+s", label: "Save (Ctrl + S)" },
+                    { value: "ctrl+f", label: "Find (Ctrl + F)" },
+                    { value: "ctrl+equal", label: "Zoom In (Ctrl + +)" },
+                    { value: "ctrl+minus", label: "Zoom Out (Ctrl + -)" },
+                    { value: "ctrl+0", label: "Zoom Reset (Ctrl + 0)" },
+                    { value: "ctrl+t", label: "New Tab (Ctrl + T)" },
+                    { value: "ctrl+w", label: "Close Tab (Ctrl + W)" },
+                    { value: "ctrl+shift+t", label: "Reopen Closed Tab (Ctrl + Shift + T)" },
+                    { value: "ctrl+tab", label: "Next Tab (Ctrl + Tab)" },
+                    { value: "ctrl+shift+tab", label: "Previous Tab (Ctrl + Shift + Tab)" },
+                    { value: "alt+tab", label: "Switch App (Alt + Tab)" },
+                    { value: "win+d", label: "Show Desktop (Win + D)" },
+                    { value: "win+l", label: "Lock Screen (Win + L)" },
+                    { value: "win+shift+s", label: "Snipping Tool (Win + Shift + S)" }
+                ]
+            },
+            {
+                label: "Standard Keyboard Keys",
+                options: [
+                    ..."abcdeghijklmnopqrstuvwxyz".split("").map(ch => ({ value: ch, label: ch.toUpperCase() })),
+                    ..."0123456789".split("").map(d => ({ value: d, label: d })),
+                    ...["f1", "f2", "f3", "f4", "f6", "f7", "f8", "f9", "f10", "f11", "f12"].map(fn => ({ value: fn, label: fn.toUpperCase() })),
+                    { value: "minus", label: "Minus (-)" },
+                    { value: "equal", label: "Equal (=)" },
+                    { value: "comma", label: "Comma (,)" },
+                    { value: "dot", label: "Dot (.)" },
+                    { value: "slash", label: "Slash (/)" }
+                ]
+            }
         ];
+
+        const KEY_ALIASES = {
+            "escape": "esc",
+            "spacebar": "space",
+            "page_up": "pageup",
+            "page_down": "pagedown",
+            "printscreen": "print_screen",
+            "sysrq": "print_screen",
+            "volumeup": "volume_up",
+            "volumedown": "volume_down",
+            "playpause": "play_pause",
+            "nextsong": "next_track",
+            "previoussong": "prev_track",
+            "prevsong": "prev_track",
+            "previous_track": "prev_track",
+            "back": "browser_back",
+            "forward": "browser_forward",
+            "mouse_left_click": "mouse_left",
+            "mouse_right_click": "mouse_right",
+            "mouse_middle_click": "mouse_middle",
+            "ctrl+plus": "ctrl+equal",
+            "ctrl++": "ctrl+equal",
+            "ctrl+-": "ctrl+minus",
+            "meta+d": "win+d",
+            "super+d": "win+d",
+            "meta+l": "win+l",
+            "super+l": "win+l",
+            "meta+shift+s": "win+shift+s",
+            "super+shift+s": "win+shift+s"
+        };
+
+        const KEY_LABEL_MAP = (() => {
+            const map = {};
+            KEY_OPTION_GROUPS.forEach(group => {
+                group.options.forEach(opt => {
+                    map[opt.value] = opt.label;
+                });
+            });
+            return map;
+        })();
+
+        function normalizeKeyName(raw) {
+            if (!raw) return "";
+            const cleaned = String(raw).replace(/\s+/g, "").toLowerCase();
+            return KEY_ALIASES[cleaned] || cleaned;
+        }
+
+        function formatKeyLabel(key) {
+            const norm = normalizeKeyName(key);
+            return KEY_LABEL_MAP[norm] || String(key).toUpperCase();
+        }
+
+        function buildKeyOptionsHTML(selectedValue, emptyValue = "", emptyLabel = "None (Disabled)") {
+            const normSelected = normalizeKeyName(selectedValue);
+            const isEmptySelected = (!normSelected || normSelected === emptyValue);
+            let html = `<option value="${escapeHtml(emptyValue)}" ${isEmptySelected ? "selected" : ""}>${escapeHtml(emptyLabel)}</option>`;
+            KEY_OPTION_GROUPS.forEach(group => {
+                html += `<optgroup label="${escapeHtml(group.label)}">`;
+                group.options.forEach(opt => {
+                    const sel = (!isEmptySelected && normSelected === opt.value) ? "selected" : "";
+                    html += `<option value="${escapeHtml(opt.value)}" ${sel}>${escapeHtml(opt.label)}</option>`;
+                });
+                html += `</optgroup>`;
+            });
+            return html;
+        }
 
         // Global key dropdown population helper
         function populateKeySelectors() {
             const selectors = document.querySelectorAll('.key-selector');
             selectors.forEach(sel => {
-                sel.innerHTML = '';
-                VALID_KEYS.forEach(key => {
-                    const opt = document.createElement('option');
-                    opt.value = key;
-                    opt.textContent = key === "" ? "None (Auto)" : key.toUpperCase();
-                    sel.appendChild(opt);
-                });
+                sel.innerHTML = buildKeyOptionsHTML("", "", "None (Disabled)");
             });
         }
 
@@ -2094,11 +2240,11 @@
             loadMediaFiles();
 
             // Populate Key selectors
-            document.getElementById('keyHideVideos').value = gk.hide_videos || '';
-            document.getElementById('keyNextStock').value = (fullConfig.stock_keys && fullConfig.stock_keys.next_stock) || '';
-            document.getElementById('keyPrevStock').value = (fullConfig.stock_keys && fullConfig.stock_keys.prev_stock) || '';
-            document.getElementById('keyNextChart').value = (fullConfig.stock_keys && fullConfig.stock_keys.next_chart) || '';
-            document.getElementById('keyPrevChart').value = (fullConfig.stock_keys && fullConfig.stock_keys.prev_chart) || '';
+            document.getElementById('keyHideVideos').value = normalizeKeyName(gk.hide_videos || '');
+            document.getElementById('keyNextStock').value = normalizeKeyName((fullConfig.stock_keys && fullConfig.stock_keys.next_stock) || '');
+            document.getElementById('keyPrevStock').value = normalizeKeyName((fullConfig.stock_keys && fullConfig.stock_keys.prev_stock) || '');
+            document.getElementById('keyNextChart').value = normalizeKeyName((fullConfig.stock_keys && fullConfig.stock_keys.next_chart) || '');
+            document.getElementById('keyPrevChart').value = normalizeKeyName((fullConfig.stock_keys && fullConfig.stock_keys.prev_chart) || '');
         }
 
         // Toggle Power save input fields opacity
@@ -2209,9 +2355,7 @@
                     // Build dropdown selections for video keys
                     const keysSelectsHTML = ['next', 'prev', 'skip_forward', 'skip_backward'].map(k => {
                         const boundKey = (v.keys && v.keys[k]) || '';
-                        let opts = VALID_KEYS.map(key => `
-                            <option value="${key}" ${boundKey===key?'selected':''}>${key===''?'None (Auto)':key.toUpperCase()}</option>
-                        `).join('');
+                        const opts = buildKeyOptionsHTML(boundKey, '', 'None (Disabled)');
                         return `
                             <div class="form-group">
                                 <label style="text-transform: capitalize;">${k.replace('_', ' ')} Key</label>
@@ -2220,10 +2364,8 @@
                         `;
                     }).join('');
 
-                    // Trigger trigger select
-                    let triggerOpts = VALID_KEYS.map(key => `
-                        <option value="${key===''?'auto':key}" ${(v.start_trigger === key || (key==='' && v.start_trigger==='auto'))?'selected':''}>${key===''?'Auto Play':key.toUpperCase()}</option>
-                    `).join('');
+                    // Trigger select
+                    const triggerOpts = buildKeyOptionsHTML(v.start_trigger || 'auto', 'auto', 'Auto Play');
 
                     el.innerHTML = `
                         <div class="accordion-header" onclick="toggleAccordion(this)">
@@ -3209,23 +3351,25 @@
             const duplicates = {};
             navKeys.forEach(item => {
                 if (item.key) {
-                    if (!duplicates[item.key]) duplicates[item.key] = [];
-                    duplicates[item.key].push(item.name);
+                    const normKey = normalizeKeyName(item.key);
+                    if (!duplicates[normKey]) duplicates[normKey] = [];
+                    duplicates[normKey].push(item.name);
                 }
             });
 
             let dupErrors = [];
             for (const key in duplicates) {
                 if (duplicates[key].length > 1) {
-                    dupErrors.push(`Key "${key.toUpperCase()}" mapped to multiple actions: ${duplicates[key].join(', ')}`);
+                    dupErrors.push(`Key "${formatKeyLabel(key)}" mapped to multiple actions: ${duplicates[key].join(', ')}`);
                 }
             }
 
             // Shared start_trigger across multiple videos is allowed, but cannot conflict with navKeys
             if (fullConfig.videos) {
                 fullConfig.videos.forEach((v, index) => {
-                    if (v.start_trigger && v.start_trigger !== 'auto' && duplicates[v.start_trigger]) {
-                        dupErrors.push(`Video ${index} Start Trigger ("${v.start_trigger.toUpperCase()}") conflicts with: ${duplicates[v.start_trigger].join(', ')}`);
+                    const normTrigger = normalizeKeyName(v.start_trigger);
+                    if (normTrigger && normTrigger !== 'auto' && duplicates[normTrigger]) {
+                        dupErrors.push(`Video ${index} Start Trigger ("${formatKeyLabel(normTrigger)}") conflicts with: ${duplicates[normTrigger].join(', ')}`);
                     }
                 });
             }
@@ -3311,7 +3455,7 @@
                     body: JSON.stringify({ key: keyName })
                 });
                 if (res.ok) {
-                    showToast('Key Injected', `Successfully sent key press for "${keyName.toUpperCase()}".`, 'info');
+                    showToast('Key Injected', `Successfully sent key press for "${formatKeyLabel(keyName)}".`, 'info');
                 } else {
                     showToast('Keystroke Refused', `Engine rejected key: "${keyName}"`, 'error');
                 }
