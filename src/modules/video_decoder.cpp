@@ -162,6 +162,8 @@ void VideoDecoder::cleanup_codec_locked() {
         this->frames_rendered_ = 0;
         this->eof_reached_ = false;
         this->is_seeking_ = false;
+        this->seek_target_sec_ = -1.0;
+        this->pending_skip_sec_ = 0.0;
         this->current_pos_sec_ = 0.0;
         this->seek_offset_sec_ = 0.0;
     }
@@ -345,15 +347,31 @@ bool VideoDecoder::is_loaded() const {
 }
 
 void VideoDecoder::skip_forward(double seconds) {
+    if (seconds <= 0) return;
     std::lock_guard<std::mutex> decode_lock(this->decode_mutex_);
-    if (!this->codec_ctx_ || !this->container_.format_ctx() || seconds <= 0) return;
+    this->pending_skip_sec_ += seconds;
+    this->pending_skip_time_ = std::chrono::steady_clock::now();
+}
 
-    double target_sec = this->current_pos_sec_ + seconds;
+void VideoDecoder::skip_backward(double seconds) {
+    if (seconds <= 0) return;
+    std::lock_guard<std::mutex> decode_lock(this->decode_mutex_);
+    this->pending_skip_sec_ -= seconds;
+    this->pending_skip_time_ = std::chrono::steady_clock::now();
+}
+
+// Performs the actual seek. Caller must hold decode_mutex_.
+void VideoDecoder::apply_pending_skip_locked() {
+    double delta = this->pending_skip_sec_;
+    this->pending_skip_sec_ = 0.0;
+    if (delta == 0.0) return;
+    if (!this->codec_ctx_ || !this->container_.format_ctx()) return;
+
+    double target_sec = std::max(0.0, this->current_pos_sec_ + delta);
     int64_t raw_dur = this->container_.format_ctx()->duration;
     if (raw_dur > 0 && raw_dur != AV_NOPTS_VALUE) {
         double duration = raw_dur / static_cast<double>(AV_TIME_BASE);
         if (target_sec > duration) {
-            std::cout << "[VideoDecoder] Target " << target_sec << "s > Duration " << duration << "s. Clipping.\n";
             target_sec = std::max(0.0, duration - 0.5);
         }
     }
@@ -362,7 +380,7 @@ void VideoDecoder::skip_forward(double seconds) {
     if (base_ts == AV_NOPTS_VALUE) base_ts = 0;
     int64_t seek_target = base_ts + static_cast<int64_t>(target_sec * AV_TIME_BASE);
 
-    std::cout << "[VideoDecoder] Skipping forward " << seconds << "s (from " << this->current_pos_sec_ << "s to " << target_sec << "s)\n";
+    std::cout << "[VideoDecoder] Skipping " << delta << "s (from " << this->current_pos_sec_ << "s to " << target_sec << "s)\n";
     {
         std::lock_guard<std::mutex> lock(this->queue_mutex_);
         while (!this->packet_queue_.empty()) { av_packet_free(&this->packet_queue_.front()); this->packet_queue_.pop_front(); }
@@ -375,46 +393,7 @@ void VideoDecoder::skip_forward(double seconds) {
         this->frames_rendered_ = 0;
         this->seek_offset_sec_ = target_sec;
         this->current_pos_sec_ = target_sec;
-        this->is_seeking_ = true;
-    }
-
-    this->audio_spillover_.clear();
-    this->spillover_offset_ = 0;
-    this->audio_prebuffering_ = true;
-
-    av_seek_frame(this->container_.format_ctx(), -1, seek_target, AVSEEK_FLAG_BACKWARD);
-    avcodec_flush_buffers(this->codec_ctx_);
-    if (this->audio_codec_ctx_) {
-        avcodec_flush_buffers(this->audio_codec_ctx_);
-        if (this->pcm_handle_) {
-            snd_pcm_drop(this->pcm_handle_);
-            snd_pcm_prepare(this->pcm_handle_);
-        }
-    }
-}
-
-void VideoDecoder::skip_backward(double seconds) {
-    std::lock_guard<std::mutex> decode_lock(this->decode_mutex_);
-    if (!this->codec_ctx_ || !this->container_.format_ctx()) return;
-
-    double target_sec = std::max(0.0, this->current_pos_sec_ - seconds);
-    int64_t base_ts = this->container_.format_ctx()->start_time;
-    if (base_ts == AV_NOPTS_VALUE) base_ts = 0;
-    int64_t seek_target = base_ts + static_cast<int64_t>(target_sec * AV_TIME_BASE);
-
-    std::cout << "[VideoDecoder] Skipping backward " << seconds << "s (from " << this->current_pos_sec_ << "s to " << target_sec << "s)\n";
-    {
-        std::lock_guard<std::mutex> lock(this->queue_mutex_);
-        while (!this->packet_queue_.empty()) { av_packet_free(&this->packet_queue_.front()); this->packet_queue_.pop_front(); }
-        while (!this->video_frame_queue_.empty()) { av_frame_free(&this->video_frame_queue_.front()); this->video_frame_queue_.pop_front(); }
-        while (!this->audio_frame_queue_.empty()) { av_frame_free(&this->audio_frame_queue_.front()); this->audio_frame_queue_.pop_front(); }
-
-        this->eof_reached_ = false;
-        this->video_start_time_ = -1.0;
-        this->last_frame_time_ = -1.0;
-        this->frames_rendered_ = 0;
-        this->seek_offset_sec_ = target_sec;
-        this->current_pos_sec_ = target_sec;
+        this->seek_target_sec_ = target_sec;  // frames before this are decoded and discarded
         this->is_seeking_ = true;
     }
 
@@ -631,6 +610,12 @@ std::expected<void, MediaError> VideoDecoder::process(double time_sec) {
     std::lock_guard<std::mutex> decode_lock(this->decode_mutex_);
     if (!this->codec_ctx_ || this->is_paused_.load()) return {};
 
+    // Debounce rapid skips into a single seek (150 ms after the last key)
+    if (this->pending_skip_sec_ != 0.0 &&
+        std::chrono::steady_clock::now() - this->pending_skip_time_ >= std::chrono::milliseconds(150)) {
+        this->apply_pending_skip_locked();
+    }
+
     // 1a. Fill Packet Queue from Container
     while (true) {
         {
@@ -667,6 +652,21 @@ std::expected<void, MediaError> VideoDecoder::process(double time_sec) {
             this->packets_sent_without_frame_ = 0;
             this->get_buffer_retry_count_ = 0;
             this->decoding_failure_count_ = 0;
+            if (this->seek_target_sec_ >= 0.0) {
+                int64_t ts = frame->best_effort_timestamp;
+                if (ts != AV_NOPTS_VALUE) {
+                    double start = this->container_.format_ctx()->start_time;
+                    start = (start == (double)AV_NOPTS_VALUE) ? 0.0 : start / AV_TIME_BASE;
+                    double pts_sec = ts * av_q2d(this->stream_timebase_) - start;
+                    if (pts_sec < this->seek_target_sec_ - 0.5 / this->stream_fps_) {
+                        av_frame_free(&frame);  // pre-target frame: decode but don't show
+                        continue;
+                    }
+                    std::lock_guard<std::mutex> lock(this->queue_mutex_);
+                    this->seek_offset_sec_ = std::max(0.0, pts_sec);  // true position of first shown frame
+                }
+                this->seek_target_sec_ = -1.0;
+            }
             std::lock_guard<std::mutex> lock(this->queue_mutex_);
             this->video_frame_queue_.push_back(frame);
         } else {
@@ -752,6 +752,16 @@ std::expected<void, MediaError> VideoDecoder::process(double time_sec) {
                 while (true) {
                     AVFrame* frame = av_frame_alloc();
                     if (avcodec_receive_frame(this->audio_codec_ctx_, frame) == 0) {
+                        if (this->seek_target_sec_ >= 0.0 && frame->pts != AV_NOPTS_VALUE &&
+                            this->audio_codec_ctx_->pkt_timebase.num > 0) {
+                            double astart = this->container_.format_ctx()->start_time;
+                            astart = (astart == (double)AV_NOPTS_VALUE) ? 0.0 : astart / AV_TIME_BASE;
+                            double a_sec = frame->pts * av_q2d(this->audio_codec_ctx_->pkt_timebase) - astart;
+                            if (a_sec + frame->nb_samples / (double)this->audio_codec_ctx_->sample_rate < this->seek_target_sec_) {
+                                av_frame_free(&frame);
+                                continue;
+                            }
+                        }
                         if (++this->decoded_audio_log_counter_ % 300 == 0) {
                             size_t avail = this->audio_spillover_.size() - this->spillover_offset_;
                             std::cout << "VideoDecoder: Decoded 300 audio frames. Current spillover: "

@@ -177,6 +177,10 @@ private:
     bool is_seeking_ = false;
     double current_pos_sec_ = 0.0;
     double seek_offset_sec_ = 0.0;
+    double seek_target_sec_ = -1.0;   // >=0 while discarding pre-target frames after a seek
+    double pending_skip_sec_ = 0.0;   // accumulated, debounced skip
+    std::chrono::steady_clock::time_point pending_skip_time_{};
+    void apply_pending_skip_locked();
 
     std::atomic<bool> is_paused_{false};
     double pause_start_time_ = -1.0;
