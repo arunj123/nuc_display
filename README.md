@@ -126,8 +126,8 @@ journalctl -u nuc_display -f
 sudo systemctl restart nuc_display
 ```
 
-### Stock Navigation Keys
-Configure keyboard shortcuts to manually cycle stocks and chart timeframes in `config.json`:
+### Stock & Media Key Bindings
+Configure keyboard, BLE/USB HID Consumer Control media buttons, mouse clicks/scroll wheels, presentation keys, or `Ctrl`/`Alt`/`Win` shortcuts to control videos and manually cycle stocks/charts in `config.json`:
 
 ```json
 {
@@ -144,6 +144,13 @@ Configure keyboard shortcuts to manually cycle stocks and chart timeframes in `c
 | :--- | :--- |
 | `prev_stock` / `next_stock` | Cycle through configured stock symbols |
 | `prev_chart` / `next_chart` | Cycle through chart timeframes |
+
+**Supported Key Categories (for `global_keys`, `stock_keys`, `videos[].start_trigger`, and `videos[].keys`):**
+- **Camera & Media (Consumer Control):** `volume_up`, `volume_down`, `mute`, `play_pause`, `next_track`, `prev_track`, `browser_back`, `browser_forward`
+- **Scrolling & Mouse (Wheel & Clicks):** `scroll_up`, `scroll_down`, `scroll_up_fast`, `scroll_down_fast`, `scroll_left`, `scroll_right`, `mouse_left`, `mouse_right`, `mouse_middle`
+- **Navigation & Presentation Keys:** `space`, `enter`, `esc`, `tab`, `backspace`, `up`, `down`, `left`, `right`, `pageup`, `pagedown`, `home`, `end`, `f5`, `f`, `print_screen`
+- **Keyboard Shortcuts:** `ctrl+c`, `ctrl+v`, `ctrl+x`, `ctrl+z`, `ctrl+y`, `ctrl+a`, `ctrl+s`, `ctrl+f`, `ctrl+equal` (`Ctrl + +`), `ctrl+minus` (`Ctrl + -`), `ctrl+0`, `ctrl+t`, `ctrl+w`, `ctrl+shift+t`, `ctrl+tab`, `ctrl+shift+tab`, `alt+tab`, `win+d`, `win+l`, `win+shift+s`
+- **Standard Keys:** `a`–`z`, `0`–`9`, `f1`–`f12`, `minus`, `equal`, `comma`, `dot`, `slash`
 
 **Available Timeframes:** 1D, 5D, 1M, 3M, 6M, YTD, 1Y
 

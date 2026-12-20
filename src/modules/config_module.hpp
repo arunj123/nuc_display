@@ -120,7 +120,24 @@ struct AppConfig {
     NewsConfig news;
 };
 
-// Key name to Linux KEY_* code mapping
+// Virtual & composite key code encoding (fits in uint16_t alongside Linux EV_KEY 0..0x2FF):
+// - Bits 0..9   (0x03FF): Base Linux KEY_* / BTN_* code (0x0001..0x02FF) or virtual scroll code (0x0301..0x0306)
+// - Bits 12..15 (0xF000): Modifier bitmask (Ctrl, Shift, Alt, Meta/Win)
+inline constexpr uint16_t KEY_BASE_MASK = 0x03FF;
+inline constexpr uint16_t KEY_MOD_MASK  = 0xF000;
+inline constexpr uint16_t KEY_MOD_CTRL  = 0x1000;
+inline constexpr uint16_t KEY_MOD_SHIFT = 0x2000;
+inline constexpr uint16_t KEY_MOD_ALT   = 0x4000;
+inline constexpr uint16_t KEY_MOD_META  = 0x8000;
+
+inline constexpr uint16_t KEY_VIRTUAL_SCROLL_UP        = 0x0301;
+inline constexpr uint16_t KEY_VIRTUAL_SCROLL_DOWN      = 0x0302;
+inline constexpr uint16_t KEY_VIRTUAL_SCROLL_UP_FAST   = 0x0303;
+inline constexpr uint16_t KEY_VIRTUAL_SCROLL_DOWN_FAST = 0x0304;
+inline constexpr uint16_t KEY_VIRTUAL_SCROLL_LEFT      = 0x0305;
+inline constexpr uint16_t KEY_VIRTUAL_SCROLL_RIGHT     = 0x0306;
+
+// Key name to Linux/composite KEY_* code mapping
 uint16_t key_name_to_code(const std::string& name);
 std::string key_code_to_name(uint16_t code);
 bool is_valid_key_name(const std::string& name);
