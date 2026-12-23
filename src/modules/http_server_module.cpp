@@ -401,6 +401,88 @@ void HttpServerModule::push_video_trigger(int index) {
     pending_triggers_.push_back(index);
 }
 
+void HttpServerModule::update_status(const SystemStatusSnapshot& snapshot) {
+    std::lock_guard<std::mutex> lock(status_mutex_);
+    status_snapshot_ = snapshot;
+}
+
+std::string HttpServerModule::build_status_json() const {
+    SystemStatusSnapshot snap;
+    {
+        std::lock_guard<std::mutex> lock(status_mutex_);
+        snap = status_snapshot_;
+    }
+    std::string ip;
+    std::string web_addr;
+    {
+        std::lock_guard<std::mutex> lock(ip_mutex_);
+        ip = ip_address_;
+        web_addr = web_address_;
+    }
+
+    nlohmann::json videos_arr = nlohmann::json::array();
+    for (const auto& v : snap.videos) {
+        videos_arr.push_back({
+            {"index", v.index},
+            {"enabled", v.enabled},
+            {"started", v.started},
+            {"loaded", v.loaded},
+            {"paused", v.paused},
+            {"audio_enabled", v.audio_enabled},
+            {"playlist_index", v.playlist_index},
+            {"playlist_count", v.playlist_count},
+            {"current_pos_sec", v.current_pos_sec},
+            {"duration_sec", v.duration_sec}
+        });
+    }
+
+    nlohmann::json cameras_arr = nlohmann::json::array();
+    for (const auto& c : snap.cameras) {
+        cameras_arr.push_back({
+            {"index", c.index},
+            {"enabled", c.enabled},
+            {"open", c.open},
+            {"device_name", c.device_name},
+            {"device_path", c.device_path}
+        });
+    }
+
+    nlohmann::json j = {
+        {"online", true},
+        {"ip_address", ip},
+        {"port", port_.load()},
+        {"web_address", web_addr},
+        {"display", {
+            {"width", snap.display_width > 0 ? snap.display_width : display_w_},
+            {"height", snap.display_height > 0 ? snap.display_height : display_h_},
+            {"headless", snap.headless},
+            {"screen_blanked", snap.screen_blanked},
+            {"videos_hidden", snap.videos_hidden}
+        }},
+        {"uptime_sec", snap.uptime_sec},
+        {"performance", {
+            {"cpu_usage", snap.cpu_usage},
+            {"ram_usage_mb", snap.ram_usage_mb},
+            {"gpu_freq_mhz", snap.gpu_freq_mhz},
+            {"gpu_max_freq_mhz", snap.gpu_max_freq_mhz},
+            {"temperature_c", snap.temperature_c}
+        }},
+        {"services", {
+            {"weather_online", snap.weather_online},
+            {"stock_online", snap.stock_online},
+            {"news_online", snap.news_online},
+            {"news_enabled", snap.news_enabled},
+            {"has_weather_data", snap.has_weather_data},
+            {"weather_summary", snap.weather_summary},
+            {"weather_temp_c", snap.weather_temp_c}
+        }},
+        {"videos", videos_arr},
+        {"cameras", cameras_arr},
+        {"config_errors", snap.config_errors}
+    };
+    return j.dump();
+}
+
 void HttpServerModule::start() {
     if (running_.exchange(true)) {
         return;
@@ -799,6 +881,9 @@ void HttpServerModule::listen_loop() {
                 {"height", display_h_}
             };
             send_json_response(client_fd, 200, "OK", resp.dump());
+        }
+        else if (method == "GET" && path_only == "/api/status") {
+            send_json_response(client_fd, 200, "OK", build_status_json());
         }
         else if (method == "GET" && path_only == "/api/media") {
             try {

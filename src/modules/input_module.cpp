@@ -179,6 +179,13 @@ void InputModule::clear_device_state(int device_id) {
 }
 
 void InputModule::process_raw_event(int device_id, const struct input_event& ev) {
+    if (ev.type == EV_SYN) {
+        if (ev.code == SYN_DROPPED) {
+            this->clear_device_state(device_id);
+        }
+        return;
+    }
+
     if (ev.type == EV_KEY) {
         const uint8_t mod_bit = modifier_bit_for_key(ev.code);
         if (mod_bit != 0) {

@@ -163,6 +163,34 @@ TEST_F(VideoDecoderTest, DestructorClosesAlsaPcm) {
     EXPECT_EQ(g_alsa_mock.state, PcmState::CLOSED);
 }
 
+// 10. Rapid skip followed immediately by pause & jump_playlist coalescing
+TEST_F(VideoDecoderTest, RapidSkipThenPauseAndJumpPlaylist) {
+    VideoDecoder decoder;
+    decoder.load_playlist({test_video_path_, test_video_path_, test_video_path_});
+    ASSERT_TRUE(decoder.is_loaded());
+    EXPECT_EQ(decoder.get_playlist_size(), 3u);
+    EXPECT_GT(decoder.get_duration_sec(), 0.0);
+
+    // Simulate 25 rapid encoder ticks followed immediately by pause
+    for (int i = 0; i < 25; ++i) {
+        decoder.skip_forward(2.0);
+    }
+    decoder.set_paused(true, 1.0);
+    EXPECT_TRUE(decoder.is_paused());
+
+    // Unpause and ensure process() completes cleanly without error
+    decoder.set_paused(false, 2.0);
+    EXPECT_FALSE(decoder.is_paused());
+    EXPECT_TRUE(decoder.process(2.0).has_value());
+
+    // Coalesced playlist jump (+5 on 3-item playlist -> index 2)
+    decoder.jump_playlist(5);
+    EXPECT_EQ(decoder.get_current_playlist_index(), 2u);
+    // Negative wrap-around (-4 from index 2 -> index 1)
+    decoder.jump_playlist(-4);
+    EXPECT_EQ(decoder.get_current_playlist_index(), 1u);
+}
+
 int main(int argc, char **argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

@@ -66,6 +66,7 @@ public:
     void load_playlist(const std::vector<PlaylistItemConfig>& playlist);
     void next_video();
     void prev_video();
+    void jump_playlist(int delta);
     void unload();
     bool is_loaded() const;
     void skip_forward(double seconds = 10.0);
@@ -74,14 +75,19 @@ public:
     void set_audio_enabled(bool enabled);
     void init_audio(const std::string& device_name = "default");
     void set_paused(bool paused, double time_sec);
+    bool is_paused() const { return is_paused_.load(); }
 
     size_t get_current_playlist_index() const { return playlist_index_.load(); }
+    size_t get_playlist_size() const;
+    double get_current_pos_sec() const;
+    double get_duration_sec() const;
 
 private:
     void cleanup_codec_locked();
     void cleanup_gl();
     bool configure_alsa_pcm_locked();
     bool advance_playlist_with_fallback(int direction);
+    void drain_video_frames_locked(bool discard_only_pre_target);
 
     std::vector<std::string> playlist_;
     std::atomic<size_t> playlist_index_{0};
@@ -178,10 +184,12 @@ private:
     double current_pos_sec_ = 0.0;
     double seek_offset_sec_ = 0.0;
     double seek_target_sec_ = -1.0;   // >=0 while discarding pre-target frames after a seek
+    mutable std::mutex skip_mutex_;
     double pending_skip_sec_ = 0.0;   // accumulated, debounced skip
     std::chrono::steady_clock::time_point pending_skip_time_{};
-    void apply_pending_skip_locked();
+    void apply_pending_skip_locked(double delta);
 
+    std::atomic<double> duration_sec_{0.0};
     std::atomic<bool> is_paused_{false};
     double pause_start_time_ = -1.0;
 };

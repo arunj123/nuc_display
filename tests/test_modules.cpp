@@ -1352,6 +1352,76 @@ TEST(HttpServerModuleTest, ControlEndpointSupportsExtendedKeysAndWebOptgroups) {
     server.stop();
 }
 
+TEST(InputModuleTest, SynDroppedClearsStuckModifiersForPlayPause) {
+    InputModule input;
+    auto make_ev = [](uint16_t type, uint16_t code, int32_t value) {
+        struct input_event ev{};
+        ev.type = type;
+        ev.code = code;
+        ev.value = value;
+        return ev;
+    };
+
+    // Hold Ctrl, then simulate kernel SYN_DROPPED (missing key release)
+    input.process_raw_event(42, make_ev(EV_KEY, KEY_LEFTCTRL, 1));
+    input.process_raw_event(42, make_ev(EV_SYN, SYN_DROPPED, 0));
+    input.process_raw_event(42, make_ev(EV_KEY, KEY_PLAYPAUSE, 1));
+
+    auto ev = input.pop_event();
+    ASSERT_TRUE(ev.has_value());
+    EXPECT_EQ(ev->code, key_name_to_code("play_pause"));
+    EXPECT_EQ(ev->value, 1);
+}
+
+TEST(HttpServerModuleTest, StatusEndpointReturnsLiveTelemetrySnapshot) {
+    InputModule input;
+    std::atomic<bool> reload_flag{false};
+    const int port = 19994;
+    HttpServerModule server(&input, "config.json", reload_flag, port, 1920, 1080);
+
+    SystemStatusSnapshot snap;
+    snap.display_width = 1920;
+    snap.display_height = 1080;
+    snap.headless = true;
+    snap.videos_hidden = false;
+    snap.uptime_sec = 42.5;
+    snap.cpu_usage = 12.3;
+    snap.ram_usage_mb = 256.0;
+    snap.weather_online = true;
+    snap.has_weather_data = true;
+    snap.weather_temp_c = 18.5;
+    snap.weather_summary = "Clear";
+    VideoStatusInfo vs;
+    vs.index = 0;
+    vs.enabled = true;
+    vs.started = true;
+    vs.loaded = true;
+    vs.paused = false;
+    vs.playlist_count = 2;
+    vs.current_pos_sec = 10.0;
+    vs.duration_sec = 60.0;
+    snap.videos.push_back(vs);
+    server.update_status(snap);
+
+    server.start();
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+
+    long code = 0;
+    std::string body = socket_http_request("GET", port, "/api/status", "", {}, &code);
+    EXPECT_EQ(code, 200);
+    auto j = nlohmann::json::parse(body);
+    EXPECT_TRUE(j["online"].get<bool>());
+    EXPECT_EQ(j["display"]["width"].get<int>(), 1920);
+    EXPECT_TRUE(j["display"]["headless"].get<bool>());
+    EXPECT_NEAR(j["performance"]["cpu_usage"].get<double>(), 12.3, 0.01);
+    EXPECT_TRUE(j["services"]["has_weather_data"].get<bool>());
+    ASSERT_EQ(j["videos"].size(), 1u);
+    EXPECT_TRUE(j["videos"][0]["started"].get<bool>());
+    EXPECT_NEAR(j["videos"][0]["duration_sec"].get<double>(), 60.0, 0.01);
+
+    server.stop();
+}
+
 int main(int argc, char **argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

@@ -325,6 +325,8 @@ int main(int argc, char** argv) {
     launch_news_task(startup_tp);
 
     auto last_perf_update = startup_tp;
+    auto last_perf_sample = startup_tp - std::chrono::seconds(5);
+    auto last_status_update = startup_tp - std::chrono::seconds(5);
     auto last_net_check = startup_tp;
     auto last_config_error_log = startup_tp;
     bool prev_net_up = utils::has_network_connectivity();
@@ -468,6 +470,7 @@ int main(int argc, char** argv) {
         }
 
         // --- POLL INPUT EVENTS ---
+        std::vector<int> playlist_jumps(video_decoders.size(), 0);
         while (auto event = input_module->pop_event()) {
             if (event->value != 1) continue; // Only handle KEY_DOWN
             uint16_t code = event->code;
@@ -493,8 +496,13 @@ int main(int argc, char** argv) {
                 // Start trigger (Toggle)
                 if (v_config.start_trigger_key > 0 && code == v_config.start_trigger_key) {
                     wait_video_task(i);
+                    playlist_jumps[i] = 0; // Cancel any stale queued jumps before toggling state
                     if (!video_started[i]) {
                         std::cout << "[Core] Key trigger: Starting video " << i << "\n";
+                        if (videos_hidden) {
+                            videos_hidden = false;
+                        }
+                        decoder->set_paused(false, render_time_sec);
                         decoder->load_playlist(v_config.playlists);
                         video_started[i] = true;
                     } else {
@@ -504,26 +512,26 @@ int main(int argc, char** argv) {
                     }
                 }
 
-                // Navigation keys
+                // Navigation keys (coalesce rapid next/prev; skip_forward/backward are non-blocking)
                 if (v_config.keys.next && code == *v_config.keys.next) {
-                    std::cout << "[Core] Key: Next video for decoder " << i << "\n";
-                    wait_video_task(i);
-                    decoder->next_video();
+                    if (video_started[i]) {
+                        playlist_jumps[i] += 1;
+                    }
                 }
                 if (v_config.keys.prev && code == *v_config.keys.prev) {
-                    std::cout << "[Core] Key: Prev video for decoder " << i << "\n";
-                    wait_video_task(i);
-                    decoder->prev_video();
+                    if (video_started[i]) {
+                        playlist_jumps[i] -= 1;
+                    }
                 }
                 if (v_config.keys.skip_forward && code == *v_config.keys.skip_forward) {
-                    std::cout << "[Core] Key: Skip forward for decoder " << i << "\n";
-                    wait_video_task(i);
-                    decoder->skip_forward(2.0);
+                    if (video_started[i]) {
+                        decoder->skip_forward(2.0);
+                    }
                 }
                 if (v_config.keys.skip_backward && code == *v_config.keys.skip_backward) {
-                    std::cout << "[Core] Key: Skip backward for decoder " << i << "\n";
-                    wait_video_task(i);
-                    decoder->skip_backward(2.0);
+                    if (video_started[i]) {
+                        decoder->skip_backward(2.0);
+                    }
                 }
             }
 
@@ -542,6 +550,15 @@ int main(int argc, char** argv) {
             }
         }
 
+        // Apply coalesced playlist jumps once per decoder
+        for (size_t i = 0; i < video_decoders.size(); ++i) {
+            if (playlist_jumps[i] != 0 && video_decoders[i] && video_started[i]) {
+                std::cout << "[Core] Key: Playlist jump (" << playlist_jumps[i] << ") for decoder " << i << "\n";
+                wait_video_task(i);
+                video_decoders[i]->jump_playlist(playlist_jumps[i]);
+            }
+        }
+
         // --- POLL HTTP VIDEO TRIGGERS ---
         if (http_server) {
             while (auto opt_idx = http_server->pop_video_trigger()) {
@@ -553,6 +570,10 @@ int main(int argc, char** argv) {
                         auto& v_config = app_config.videos[i];
                         if (!video_started[i]) {
                             std::cout << "[Core] Web trigger: Starting video " << i << "\n";
+                            if (videos_hidden) {
+                                videos_hidden = false;
+                            }
+                            decoder->set_paused(false, render_time_sec);
                             decoder->load_playlist(v_config.playlists);
                             video_started[i] = true;
                         } else {
@@ -662,11 +683,80 @@ int main(int argc, char** argv) {
             launch_news_task(now);
         }
 
-        // --- CHECK PERFORMANCE LOG (Every 30s) ---
-        if (now - last_perf_update >= std::chrono::seconds(30)) {
+        // --- SAMPLE PERFORMANCE (Every 2s) & LOG (Every 30s) ---
+        if (now - last_perf_sample >= std::chrono::seconds(2)) {
             perf_monitor->update();
+            last_perf_sample = now;
+        }
+        if (now - last_perf_update >= std::chrono::seconds(30)) {
             perf_monitor->log();
             last_perf_update = now;
+        }
+
+        // --- PUBLISH LIVE STATUS TO HTTP SERVER (Every 1s) ---
+        if (http_server && now - last_status_update >= std::chrono::seconds(1)) {
+            last_status_update = now;
+            modules::SystemStatusSnapshot snap;
+            snap.display_width = display ? static_cast<int>(display->width()) : 1920;
+            snap.display_height = display ? static_cast<int>(display->height()) : 1080;
+            snap.headless = headless_mode;
+            snap.screen_blanked = screen_blanked;
+            snap.videos_hidden = videos_hidden;
+            snap.uptime_sec = render_time_sec;
+
+            const auto& ps = perf_monitor->stats();
+            snap.cpu_usage = ps.cpu_usage;
+            snap.ram_usage_mb = ps.ram_usage_mb;
+            snap.gpu_freq_mhz = ps.gpu_freq_mhz;
+            snap.gpu_max_freq_mhz = ps.gpu_max_freq_mhz;
+            snap.temperature_c = ps.temperature_c;
+
+            snap.weather_online = weather_state.online;
+            snap.stock_online = stock_state.online;
+            snap.news_online = news_state.online;
+            snap.news_enabled = app_config.news.enabled;
+            if (weather_data) {
+                snap.has_weather_data = true;
+                snap.weather_summary = weather_data->description;
+                snap.weather_temp_c = weather_data->temperature;
+            }
+
+            snap.videos.reserve(app_config.videos.size());
+            for (size_t i = 0; i < app_config.videos.size(); ++i) {
+                modules::VideoStatusInfo vs;
+                vs.index = static_cast<int>(i);
+                vs.enabled = app_config.videos[i].enabled;
+                vs.audio_enabled = app_config.videos[i].audio_enabled;
+                vs.started = (i < video_started.size()) ? video_started[i] : false;
+                vs.playlist_count = static_cast<int>(app_config.videos[i].playlists.size());
+                if (i < video_decoders.size() && video_decoders[i]) {
+                    vs.loaded = video_decoders[i]->is_loaded();
+                    vs.paused = video_decoders[i]->is_paused();
+                    vs.playlist_index = static_cast<int>(video_decoders[i]->get_current_playlist_index());
+                    vs.current_pos_sec = video_decoders[i]->get_current_pos_sec();
+                    vs.duration_sec = video_decoders[i]->get_duration_sec();
+                }
+                snap.videos.push_back(vs);
+            }
+
+            snap.cameras.reserve(app_config.cameras.size());
+            for (size_t i = 0; i < app_config.cameras.size(); ++i) {
+                modules::CameraStatusInfo cs;
+                cs.index = static_cast<int>(i);
+                cs.enabled = app_config.cameras[i].enabled;
+                cs.device_path = app_config.cameras[i].device;
+                if (i < cameras.size() && cameras[i]) {
+                    cs.open = cameras[i]->is_open();
+                    if (cs.open) {
+                        cs.device_name = cameras[i]->device_name();
+                        cs.device_path = cameras[i]->device_path();
+                    }
+                }
+                snap.cameras.push_back(cs);
+            }
+
+            snap.config_errors = config_errors;
+            http_server->update_status(snap);
         }
 
         // Periodically log config errors if running degraded

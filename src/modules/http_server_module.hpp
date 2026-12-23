@@ -16,6 +16,54 @@ struct QrCodeImage {
     int size = 0;
 };
 
+struct VideoStatusInfo {
+    int index = 0;
+    bool enabled = false;
+    bool started = false;
+    bool loaded = false;
+    bool paused = false;
+    bool audio_enabled = false;
+    int playlist_index = 0;
+    int playlist_count = 0;
+    double current_pos_sec = 0.0;
+    double duration_sec = 0.0;
+};
+
+struct CameraStatusInfo {
+    int index = 0;
+    bool enabled = false;
+    bool open = false;
+    std::string device_name;
+    std::string device_path;
+};
+
+struct SystemStatusSnapshot {
+    int display_width = 1920;
+    int display_height = 1080;
+    bool headless = false;
+    bool screen_blanked = false;
+    bool videos_hidden = false;
+    double uptime_sec = 0.0;
+
+    double cpu_usage = 0.0;
+    double ram_usage_mb = 0.0;
+    double gpu_freq_mhz = 0.0;
+    double gpu_max_freq_mhz = 0.0;
+    double temperature_c = 0.0;
+
+    bool weather_online = true;
+    bool stock_online = true;
+    bool news_online = true;
+    bool news_enabled = true;
+    std::string weather_summary;
+    double weather_temp_c = 0.0;
+    bool has_weather_data = false;
+
+    std::vector<VideoStatusInfo> videos;
+    std::vector<CameraStatusInfo> cameras;
+    std::vector<std::string> config_errors;
+};
+
 class HttpServerModule {
 public:
     HttpServerModule(InputModule* input_module, const std::string& config_path, std::atomic<bool>& reload_flag,
@@ -40,10 +88,13 @@ public:
     std::optional<int> pop_video_trigger();
     void push_video_trigger(int index);
 
+    void update_status(const SystemStatusSnapshot& snapshot);
+
 private:
     void listen_loop();
     void generate_qr_code(const std::string& text);
     std::string get_local_ip() const;
+    std::string build_status_json() const;
 
     InputModule* input_module_;
     std::string config_path_;
@@ -66,6 +117,9 @@ private:
 
     std::mutex trigger_mutex_;
     std::vector<int> pending_triggers_;
+
+    mutable std::mutex status_mutex_;
+    SystemStatusSnapshot status_snapshot_;
 };
 
 } // namespace nuc_display::modules
