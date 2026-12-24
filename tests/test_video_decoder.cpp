@@ -166,7 +166,7 @@ TEST_F(VideoDecoderTest, DestructorClosesAlsaPcm) {
 // 10. Rapid skip followed immediately by pause & jump_playlist coalescing
 TEST_F(VideoDecoderTest, RapidSkipThenPauseAndJumpPlaylist) {
     VideoDecoder decoder;
-    decoder.load_playlist({test_video_path_, test_video_path_, test_video_path_});
+    decoder.load_playlist(std::vector<std::string>{test_video_path_, test_video_path_, test_video_path_});
     ASSERT_TRUE(decoder.is_loaded());
     EXPECT_EQ(decoder.get_playlist_size(), 3u);
     EXPECT_GT(decoder.get_duration_sec(), 0.0);
